@@ -37,4 +37,8 @@ This repository is public. Never commit secrets (`.dev.vars*`, tokens, keys), re
 
 ## Deploying
 
-Commit before deploying. Run `wrangler deploy` or remote D1 migrations only when the owner asks.
+Cloudflare Workers Builds deploys automatically: every merge to `main` runs the tests, applies remote D1 migrations, then deploys the Worker. Merging a PR is deploying it.
+
+- Never run `wrangler deploy` or `wrangler d1 migrations apply --remote` by hand. Ship changes by opening a PR.
+- A schema change goes in a new file under `migrations/` in the same PR as the code that needs it. Migrations run before the deploy, so the code already live keeps running on the migrated database until the new version is up, or for good if the deploy fails. Write migrations that the live code still works with: add tables and columns rather than renaming or dropping ones it uses.
+- Never edit a migration that has been merged; add a new one.
