@@ -54,6 +54,21 @@ describe("writeMemory", () => {
 		expect(await writeMemory(db, "/missing.md", "x", 3)).toEqual({ ok: false, kind: "not_found" });
 	});
 
+	it("rejects a file re-created at the same version when content is expected", async () => {
+		await writeMemory(db, "/a.md", "old", "new");
+		await deleteMemory(db, "/a.md", 1);
+		await writeMemory(db, "/a.md", "recreated", "new");
+		expect(await writeMemory(db, "/a.md", "old, edited", 1, "old")).toMatchObject({
+			ok: false,
+			kind: "conflict",
+			current: { version: 1, content: "recreated" },
+		});
+		expect(await writeMemory(db, "/a.md", "recreated, edited", 1, "recreated")).toMatchObject({
+			ok: true,
+			version: 2,
+		});
+	});
+
 	it("overwrites without if_version", async () => {
 		await writeMemory(db, "/a.md", "one");
 		expect(await writeMemory(db, "/a.md", "two")).toMatchObject({ ok: true, version: 2 });

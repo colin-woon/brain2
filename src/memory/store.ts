@@ -76,11 +76,17 @@ export async function readMemories(
 	return new Map(results.map((r) => [r.path, r]));
 }
 
+/**
+ * With a numeric `ifVersion`, `expectedContent` also requires the stored content
+ * to be unchanged. A file deleted and re-created at the same path restarts at
+ * version 1, so the version alone cannot tell it apart from the old file.
+ */
 export async function writeMemory(
 	db: D1Database,
 	path: string,
 	content: string,
 	ifVersion?: IfVersion,
+	expectedContent?: string,
 ): Promise<WriteResult> {
 	const now = new Date().toISOString();
 	let row: { version: number } | null;
@@ -108,9 +114,9 @@ export async function writeMemory(
 		row = await db
 			.prepare(
 				`UPDATE memories SET content = ?2, updated_at = ?3, version = version + 1, sync_status = 'pending'
-				 WHERE path = ?1 AND version = ?4 RETURNING version`,
+				 WHERE path = ?1 AND version = ?4 AND (?5 IS NULL OR content = ?5) RETURNING version`,
 			)
-			.bind(path, content, now, ifVersion)
+			.bind(path, content, now, ifVersion, expectedContent ?? null)
 			.first();
 	}
 
@@ -150,8 +156,9 @@ export async function deleteMemory(
 
 /**
  * Applies `change` to the file's current content and saves it, but only if the
- * file is still at `ifVersion`. The final write is conditional too, so an
- * update from another client between the read and the write is a conflict.
+ * file is still at `ifVersion`. The final write checks the version and the
+ * content it read, so an update, or a delete and re-create, from another
+ * client between the read and the write is a conflict.
  */
 async function modifyMemory(
 	db: D1Database,
@@ -168,7 +175,7 @@ async function modifyMemory(
 
 	const tooLarge = validateContent(changed.content);
 	if (tooLarge) return { ok: false, kind: "too_large", message: tooLarge };
-	return writeMemory(db, path, changed.content, ifVersion);
+	return writeMemory(db, path, changed.content, ifVersion, current.content);
 }
 
 export function editMemory(
