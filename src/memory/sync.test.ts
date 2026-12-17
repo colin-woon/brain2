@@ -1,0 +1,254 @@
+import { Buffer } from "node:buffer";
+import { beforeEach, describe, expect, it } from "vitest";
+import { useTestD1 } from "../test/d1";
+import { deleteMemory, editMemory, writeMemory } from "./store";
+import { backupFromEnv, type GitHubBackup, syncAll, syncFile, syncFileSafely } from "./sync";
+
+/** In-memory stand-in for the GitHub Contents API of one repo. */
+class FakeGitHub {
+	files = new Map<string, { sha: string; content: string }>();
+	calls: { method: string; path: string; body?: { message: string; sha?: string } }[] = [];
+	/** When set, every request returns this status. */
+	failWith?: number;
+	/** Runs before a PUT is applied, to simulate a change in D1 during the push. */
+	beforePut?: () => Promise<void>;
+	private nextSha = 0;
+
+	addFile(path: string, content: string) {
+		const sha = `sha${++this.nextSha}`;
+		this.files.set(path, { sha, content });
+		return sha;
+	}
+
+	fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
+		const path = decodeURIComponent(new URL(String(input)).pathname.replace("/repos/owner/backup/contents/", ""));
+		const method = init?.method ?? "GET";
+		const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+		this.calls.push({ method, path, body });
+		if (this.failWith) return respond(this.failWith, {});
+
+		const file = this.files.get(path);
+		switch (method) {
+			case "GET":
+				return file ? respond(200, { sha: file.sha }) : respond(404, {});
+			case "PUT": {
+				await this.beforePut?.();
+				if (file && !body.sha) return respond(422, {});
+				if (file && body.sha !== file.sha) return respond(409, {});
+				if (!file && body.sha) return respond(404, {});
+				const sha = this.addFile(path, Buffer.from(body.content, "base64").toString("utf8"));
+				return respond(file ? 200 : 201, { content: { sha } });
+			}
+			case "DELETE":
+				if (!file) return respond(404, {});
+				if (body.sha !== file.sha) return respond(409, {});
+				this.files.delete(path);
+				return respond(200, {});
+		}
+		return respond(405, {});
+	}) as typeof fetch;
+}
+
+function respond(status: number, body: object) {
+	return new Response(JSON.stringify(body), { status, headers: { "Content-Type": "application/json" } });
+}
+
+const getDb = useTestD1();
+let db: D1Database;
+let github: FakeGitHub;
+let backup: GitHubBackup;
+
+beforeEach(() => {
+	db = getDb();
+	github = new FakeGitHub();
+	backup = { token: "test-token", repo: "owner/backup", fetch: github.fetch };
+});
+
+const row = (path: string) =>
+	db.prepare("SELECT version, synced_sha, sync_status FROM memories WHERE path = ?").bind(path).first();
+
+describe("pushing files", () => {
+	it("creates a file and marks the row synced", async () => {
+		await writeMemory(db, "/people/sam.md", "# Sam", "new");
+		await syncFile(db, backup, "/people/sam.md");
+
+		expect(github.files.get("people/sam.md")?.content).toBe("# Sam");
+		expect(github.calls).toMatchObject([
+			{ method: "PUT", body: { message: "brain2: update people/sam.md (v1)" } },
+		]);
+		expect(github.calls[0].body).not.toHaveProperty("sha");
+		expect(await row("/people/sam.md")).toEqual({ version: 1, synced_sha: "sha1", sync_status: "synced" });
+	});
+
+	it("updates with the stored sha", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		await editMemory(db, "/a.md", "one", "two", 1);
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.calls[1]).toMatchObject({ method: "PUT", body: { sha: "sha1" } });
+		expect(github.files.get("a.md")?.content).toBe("two");
+		expect(await row("/a.md")).toMatchObject({ synced_sha: "sha2", sync_status: "synced" });
+	});
+
+	it("does nothing for a synced row", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		await syncFile(db, backup, "/a.md");
+		expect(github.calls).toHaveLength(1);
+	});
+
+	it("overwrites a file changed in GitHub, since D1 wins", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		github.addFile("a.md", "edited on GitHub"); // new sha, stored sha now stale
+		await editMemory(db, "/a.md", "one", "two", 1);
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.calls.map((c) => c.method)).toEqual(["PUT", "PUT", "GET", "PUT"]);
+		expect(github.files.get("a.md")?.content).toBe("two");
+		expect(await row("/a.md")).toMatchObject({ sync_status: "synced" });
+	});
+
+	it("overwrites a leftover file when a path is re-created", async () => {
+		github.addFile("a.md", "old file");
+		await writeMemory(db, "/a.md", "new file", "new");
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.calls.map((c) => c.method)).toEqual(["PUT", "GET", "PUT"]);
+		expect(github.files.get("a.md")?.content).toBe("new file");
+	});
+
+	it("leaves the row pending if it changes during the push", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		github.beforePut = async () => {
+			github.beforePut = undefined;
+			await editMemory(db, "/a.md", "one", "two", 1);
+		};
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.files.get("a.md")?.content).toBe("one");
+		expect(await row("/a.md")).toMatchObject({ version: 2, sync_status: "pending" });
+
+		await syncFile(db, backup, "/a.md");
+		expect(github.files.get("a.md")?.content).toBe("two");
+		expect(await row("/a.md")).toMatchObject({ sync_status: "synced" });
+	});
+
+	it("leaves the row pending if it is deleted and re-created at the same version during the push", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		github.beforePut = async () => {
+			github.beforePut = undefined;
+			await deleteMemory(db, "/a.md", 1);
+			await writeMemory(db, "/a.md", "different", "new");
+		};
+		await syncFile(db, backup, "/a.md");
+		expect(await row("/a.md")).toMatchObject({ version: 1, sync_status: "pending" });
+	});
+
+	it("marks the row failed on an API error, and a later pass recovers", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		github.failWith = 500;
+		await expect(syncFile(db, backup, "/a.md")).rejects.toThrow("500");
+		expect(await row("/a.md")).toMatchObject({ sync_status: "failed" });
+		await expect(syncFileSafely(db, backup, "/a.md")).resolves.toBeUndefined();
+
+		github.failWith = undefined;
+		await syncAll(db, backup);
+		expect(await row("/a.md")).toMatchObject({ sync_status: "synced" });
+	});
+});
+
+describe("deleting files", () => {
+	const pendingDeletes = async () =>
+		(await db.prepare("SELECT path FROM pending_deletes").all()).results;
+
+	it("deletes with the stored sha and clears the pending delete", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		await deleteMemory(db, "/a.md", 1);
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.calls[1]).toMatchObject({
+			method: "DELETE",
+			body: { sha: "sha1", message: "brain2: delete a.md" },
+		});
+		expect(github.files.has("a.md")).toBe(false);
+		expect(await pendingDeletes()).toEqual([]);
+	});
+
+	it("only clears the pending delete for a file never pushed", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await deleteMemory(db, "/a.md", 1);
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.calls.map((c) => c.method)).toEqual(["GET"]);
+		expect(await pendingDeletes()).toEqual([]);
+	});
+
+	it("removes a leftover file even without a stored sha", async () => {
+		github.addFile("a.md", "old file");
+		await writeMemory(db, "/a.md", "new file", "new");
+		await deleteMemory(db, "/a.md", 1);
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.files.has("a.md")).toBe(false);
+		expect(await pendingDeletes()).toEqual([]);
+	});
+
+	it("retries with a fresh sha when the stored one is stale", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		github.addFile("a.md", "edited on GitHub");
+		await deleteMemory(db, "/a.md", 1);
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.calls.map((c) => c.method)).toEqual(["PUT", "DELETE", "GET", "DELETE"]);
+		expect(github.files.has("a.md")).toBe(false);
+	});
+
+	it("keeps the pending delete when the API fails", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		await deleteMemory(db, "/a.md", 1);
+		github.failWith = 503;
+		await syncFileSafely(db, backup, "/a.md");
+		expect(await pendingDeletes()).toEqual([{ path: "/a.md" }]);
+	});
+});
+
+describe("syncAll", () => {
+	it("pushes unsynced rows and processes deletes, skipping synced rows", async () => {
+		await writeMemory(db, "/synced.md", "s", "new");
+		await syncFile(db, backup, "/synced.md");
+		await writeMemory(db, "/gone.md", "g", "new");
+		await syncFile(db, backup, "/gone.md");
+		github.calls = [];
+
+		await writeMemory(db, "/new.md", "n", "new");
+		await deleteMemory(db, "/gone.md", 1);
+		await syncAll(db, backup);
+
+		expect(github.calls.map((c) => `${c.method} ${c.path}`).sort()).toEqual(["DELETE gone.md", "PUT new.md"]);
+		expect([...github.files.keys()].sort()).toEqual(["new.md", "synced.md"]);
+	});
+});
+
+describe("backupFromEnv", () => {
+	it("needs both the token and the repo", () => {
+		expect(backupFromEnv({ GITHUB_BACKUP_REPO: "owner/backup" })).toBeNull();
+		expect(backupFromEnv({ GITHUB_BACKUP_TOKEN: "t" })).toBeNull();
+		expect(backupFromEnv({ GITHUB_BACKUP_TOKEN: "t", GITHUB_BACKUP_REPO: "owner/backup" })).toEqual({
+			token: "t",
+			repo: "owner/backup",
+		});
+	});
+});
+
+describe("misconfiguration", () => {
+	it("reports a missing repo or token access as 404", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		github.failWith = 404;
+		await expect(syncFile(db, backup, "/a.md")).rejects.toThrow("404");
+	});
+});
