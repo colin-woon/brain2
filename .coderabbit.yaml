@@ -1,0 +1,15 @@
+# CodeRabbit settings: https://docs.coderabbit.ai/reference/configuration
+language: en-US
+
+# Max 250 characters.
+tone_instructions: "Short plain sentences for a junior dev. Say what breaks, how, and the fix. Bold each industry term once with a plain meaning, e.g. **race condition** (two requests step on each other). Keep full accuracy; never drop a finding."
+
+reviews:
+  # Applies to every review comment, on top of the tone above.
+  path_instructions:
+    - path: "**/*"
+      instructions: |
+        Explain each finding as: 1) what goes wrong, in plain words;
+        2) a tiny step-by-step example; 3) the fix. End with a "Terms" line
+        listing each industry term used (e.g. ABA problem, TOCTOU,
+        optimistic locking) with a one-line meaning.
