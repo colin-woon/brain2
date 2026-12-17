@@ -12,6 +12,13 @@
   // https://<worker-name>.<your-subdomain>.workers.dev/mcp
   "vars": {
     "MCP_RESOURCE": "https://brain2.colin-wyj.workers.dev/mcp",
+    // Private repo that receives a commit for every memory change (Phase 3).
+    // The token is the GITHUB_BACKUP_TOKEN secret; without it, sync is skipped.
+    "GITHUB_BACKUP_REPO": "colin-woon/brain2-memory",
+  },
+  // Retry pass for failed or pending GitHub backup syncs.
+  "triggers": {
+    "crons": ["*/15 * * * *"],
   },
   /**
 	 * Note: Use secrets to store sensitive data.

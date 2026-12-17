@@ -1,3 +1,5 @@
 GITHUB_CLIENT_ID=<your github client id>
 GITHUB_CLIENT_SECRET=<your github client secret>
 COOKIE_ENCRYPTION_KEY=<your cookie cookie encryption key>
+# Optional: fine-grained token for the private backup repo (Contents: read & write)
+GITHUB_BACKUP_TOKEN=<your backup repo token>
