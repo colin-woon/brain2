@@ -31,6 +31,7 @@ Memory is a set of **markdown files addressed by path**, for example:
 - The **calling AI decides** what to save, where to put it, and how to word it. The server is deliberately dumb storage plus search. Don't build auto-categorization, LLM fact extraction, smart merging or embeddings.
 - **Cloudflare D1 is the source of truth.** Agents read and write only through the Worker.
 - **GitHub is backup and version history only.** Every change is mirrored as a commit to a private repo with the same file layout. Agents never read from GitHub.
+- The mirror is **one-way** (D1 → GitHub). Edits made directly in the backup repo are not synced back and will be overwritten by D1. See section 6 for the design and section 10 for the repo split.
 
 ### Why D1 (not KV or R2)
 - KV is eventually consistent (about 60s propagation). A note saved from Claude could be stale when ChatGPT reads it seconds later. KV is also limited to 1 write per second per key.
@@ -113,6 +114,17 @@ Also:
 - Add a **Cron Trigger** (e.g. every 15 minutes) that retries rows with `sync_status != 'synced'` and processes `pending_deletes`.
 - If the server sees a sha conflict, D1 wins. Re-fetch the sha and overwrite.
 
+### Sync design (one-way mirror)
+- The sync step lives in `src/memory/sync.ts`. It selects rows where `sync_status != 'synced'`, plus everything in `pending_deletes`, and pushes them to GitHub one file per commit. The commit message is e.g. `brain2: update people/sam.md (v3)`.
+- It always reads the **current** D1 content when it runs, so rapid edits to one file collapse into a single commit.
+- After a successful commit, store the new blob sha and set `synced` only `WHERE version = <the version that was pushed>`. If the file changed during the push, the row stays pending and the next pass picks it up.
+- Deletes: send `DELETE` with the stored `synced_sha`, then remove the `pending_deletes` row. If the file was never synced (sha is null), just drop the row.
+- On a stale-sha response (409 or 422), fetch the current sha for that path and retry once.
+- Two triggers: an immediate sync through `ctx.waitUntil` after each write or delete, and the Cron Trigger as the retry and reconcile pass.
+- Use a separate fine-grained token for this. Don't reuse the GitHub OAuth app, which is for login only.
+- Tests: Vitest with a mocked `fetch`, covering create, update, delete, stale-sha retry, the edit-during-push race, and failure leaving the row pending.
+- One commit per file is fine at personal scale. The git data API could make atomic multi-file commits, but it isn't needed.
+
 ---
 
 ## 7. Build phases
@@ -158,3 +170,31 @@ Also:
 - Tool errors must be **returned as readable messages** the AI can act on (e.g. "Version conflict: current version is 4. Current content follows."), not stack traces.
 - Never log memory content or secrets.
 - Ask before adding new Cloudflare products or paid features.
+
+---
+
+## 10. Repositories and publishing
+
+There are two repos, and they don't reference each other. The Worker is the only link between them.
+
+| Repo | Visibility | Contents |
+|---|---|---|
+| `brain2` (this repo) | Public (planned) | Server code, migrations (schema only), docs. No memory content. |
+| `colin-woon/brain2-memory` | **Private** | Memories as markdown files, one commit per change. Written only by the Worker's sync step. |
+
+```
+AI client ──> Worker (public code repo) ──> D1 (Cloudflare, live data)
+                       │
+                       └── GitHub API commit ──> private data repo (history)
+```
+
+- **D1 data never appears in the code repo.** D1 is hosted in the Cloudflare account. The code repo holds only the binding and the schema.
+- The private repo starts empty. Nothing is pushed from a laptop. To get the files locally, `git clone` it. Local edits are not synced back.
+- **Why public:** CodeRabbit's free plan gives full reviews on public repos only.
+
+### Checklist before making the code repo public
+1. Scan the **full git history** (not just the current tree) for secrets, `.dev.vars` or `.env` files, and any seed or test data containing real memories. Rotate anything found or rewrite history.
+2. Review `wrangler.jsonc`: the D1 `database_id`, KV `id`, worker URL (`MCP_RESOURCE`) and the hardcoded `ALLOWED_LOGIN`. They aren't credentials, but consider moving them to a gitignored file with a committed `wrangler.example.jsonc`.
+3. Confirm the endpoint's auth relies on secrets (OAuth, `wrangler secret`), not on the code being private. Public code means anyone can read how auth works.
+4. Skim tool descriptions and prompts for anything personal, since they become public.
+5. Install CodeRabbit on the public repo only. The private data repo needs no review tooling.
