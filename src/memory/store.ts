@@ -4,6 +4,9 @@
  * into readable messages.
  */
 
+import { validateContent } from "./paths";
+import { appendOnNewLine, likePrefix, replaceOnce } from "./text";
+
 export type MemoryFile = {
 	path: string;
 	content: string;
@@ -25,20 +28,29 @@ export type WriteResult =
 	| { ok: false; kind: "conflict"; current: MemoryFile }
 	| { ok: false; kind: "not_found" };
 
+export type EditResult =
+	| WriteResult
+	| { ok: false; kind: "match_count"; matches: number }
+	| { ok: false; kind: "too_large"; message: string };
+
+export type SearchHit = {
+	path: string;
+	snippet: string;
+	updated_at: string;
+};
+
 export type DeleteResult =
 	| { ok: true }
 	| { ok: false; kind: "conflict"; current: MemoryFile }
 	| { ok: false; kind: "not_found" };
 
 export async function listMemories(db: D1Database, prefix: string): Promise<MemoryListing[]> {
-	// '_' is a valid path character but a LIKE wildcard, so escape it (and '%', '\').
-	const pattern = `${prefix.replace(/[\\%_]/g, (c) => `\\${c}`)}%`;
 	const { results } = await db
 		.prepare(
 			`SELECT path, length(CAST(content AS BLOB)) AS size, updated_at
 			 FROM memories WHERE path LIKE ? ESCAPE '\\' ORDER BY path`,
 		)
-		.bind(pattern)
+		.bind(likePrefix(prefix))
 		.all<MemoryListing>();
 	return results;
 }
@@ -134,4 +146,75 @@ export async function deleteMemory(
 		return current ? { ok: false, kind: "conflict", current } : { ok: false, kind: "not_found" };
 	}
 	return { ok: true };
+}
+
+/**
+ * Applies `change` to the file's current content and saves it, but only if the
+ * file is still at `ifVersion`. The final write is conditional too, so an
+ * update from another client between the read and the write is a conflict.
+ */
+async function modifyMemory(
+	db: D1Database,
+	path: string,
+	ifVersion: number,
+	change: (content: string) => { ok: true; content: string } | { ok: false; kind: "match_count"; matches: number },
+): Promise<EditResult> {
+	const current = await readMemory(db, path);
+	if (!current) return { ok: false, kind: "not_found" };
+	if (current.version !== ifVersion) return { ok: false, kind: "conflict", current };
+
+	const changed = change(current.content);
+	if (!changed.ok) return changed;
+
+	const tooLarge = validateContent(changed.content);
+	if (tooLarge) return { ok: false, kind: "too_large", message: tooLarge };
+	return writeMemory(db, path, changed.content, ifVersion);
+}
+
+export function editMemory(
+	db: D1Database,
+	path: string,
+	oldStr: string,
+	newStr: string,
+	ifVersion: number,
+): Promise<EditResult> {
+	return modifyMemory(db, path, ifVersion, (content) => {
+		const replaced = replaceOnce(content, oldStr, newStr);
+		return replaced.ok ? replaced : { ok: false, kind: "match_count", matches: replaced.matches };
+	});
+}
+
+export function appendMemory(
+	db: D1Database,
+	path: string,
+	addition: string,
+	ifVersion: IfVersion,
+): Promise<EditResult> {
+	if (ifVersion === "new") return writeMemory(db, path, addition, "new");
+	return modifyMemory(db, path, ifVersion, (content) => ({
+		ok: true,
+		content: appendOnNewLine(content, addition),
+	}));
+}
+
+/** Full-text search; `ftsQuery` must come from `toFtsQuery`. Best matches first. */
+export async function searchMemories(
+	db: D1Database,
+	ftsQuery: string,
+	prefix: string,
+	limit: number,
+): Promise<SearchHit[]> {
+	const { results } = await db
+		.prepare(
+			`SELECT memories_fts.path AS path,
+			        snippet(memories_fts, 1, '**', '**', '…', 16) AS snippet,
+			        memories.updated_at AS updated_at
+			 FROM memories_fts JOIN memories ON memories.path = memories_fts.path
+			 WHERE memories_fts MATCH ?1 AND memories_fts.path LIKE ?2 ESCAPE '\\'
+			 ORDER BY bm25(memories_fts)
+			 LIMIT ?3`,
+		)
+		.bind(ftsQuery, likePrefix(prefix), limit)
+		.all<SearchHit>();
+	return results;
 }
