@@ -28,9 +28,14 @@
       "id": "607e2c4cf403469184ba7a058ce82c0d"
     }
   ],
-  "ai": {
-    "binding": "AI"
-  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "brain2",
+      "database_id": "d08e5dd6-1015-480a-becc-82aa42857970",
+      "migrations_dir": "migrations"
+    }
+  ],
   "observability": {
     "enabled": true
   },
