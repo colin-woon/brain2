@@ -274,12 +274,19 @@ describe("syncAll", () => {
 	});
 
 	it("rotates through files so ones that keep failing cannot block the rest", async () => {
-		// More failing files than one pass handles, all tried before.
+		// More failed files than one pass handles, each tried before, oldest first.
+		// Seeded in one batch: failing each through the API is too slow for CI.
 		const failing = Array.from({ length: MAX_FILES_PER_PASS + 1 }, (_, i) => `/fail${String(i).padStart(2, "0")}.md`);
-		for (const path of failing) await writeMemory(db, path, "x", "new");
-		github.failWith = 500;
-		for (const path of failing) await syncFileSafely(db, backup, path);
-		github.failWith = undefined;
+		await db.batch(
+			failing.map((path, i) =>
+				db
+					.prepare(
+						`INSERT INTO memories (path, content, created_at, updated_at, sync_status, sync_attempted_at)
+						 VALUES (?1, 'x', ?2, ?2, 'failed', ?2)`,
+					)
+					.bind(path, new Date(Date.UTC(2026, 0, 1, 0, 0, i)).toISOString()),
+			),
+		);
 
 		await writeMemory(db, "/healthy.md", "h", "new");
 		github.calls = [];
@@ -295,7 +302,7 @@ describe("syncAll", () => {
 		// The next pass reaches the file the first one left out.
 		await syncAll(db, backup);
 		expect(await row(failing[failing.length - 1])).toMatchObject({ sync_status: "synced" });
-	});
+	}, 30_000); // 16 real syncs against local D1; slow on the CI build machine.
 });
 
 describe("locking", () => {
