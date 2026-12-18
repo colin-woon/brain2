@@ -7,9 +7,8 @@ language: en-US
 tone_instructions: "Terse like smart caveman. Answer first. All technical substance stay, only fluff die. Short words, max 20 per sentence. Never drop not/never/no/only. Code, paths, errors verbatim. Bold each industry term once with plain meaning."
 
 reviews:
-  # Summary sections that add noise. Sequence diagrams and the review effort
-  # estimate stay on (both default to true).
-  changed_files_summary: false
+  # Summary sections that add noise. Sequence diagrams, the review effort
+  # estimate and the changed files summary stay on (all default to true).
   related_issues: false
   related_prs: false
   suggested_labels: false
