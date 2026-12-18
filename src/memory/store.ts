@@ -126,7 +126,15 @@ export async function writeMemory(
 	}
 
 	// A file re-created after a delete must not be removed from the backup later.
-	await db.prepare("DELETE FROM pending_deletes WHERE path = ?").bind(path).run();
+	// Only while the row still exists: a delete that ran after this write left a
+	// newer pending delete, which must stay.
+	await db
+		.prepare(
+			`DELETE FROM pending_deletes
+			 WHERE path = ?1 AND EXISTS (SELECT 1 FROM memories WHERE path = ?1)`,
+		)
+		.bind(path)
+		.run();
 	return { ok: true, version: row.version, created: row.version === 1 };
 }
 

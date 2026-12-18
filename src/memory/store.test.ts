@@ -1,9 +1,5 @@
-import { execFileSync } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import { afterAll, beforeAll, beforeEach, describe, expect, it } from "vitest";
-import { getPlatformProxy } from "wrangler";
+import { beforeEach, describe, expect, it } from "vitest";
+import { useTestD1 } from "../test/d1";
 import {
 	appendMemory,
 	deleteMemory,
@@ -16,27 +12,10 @@ import {
 } from "./store";
 import { toFtsQuery } from "./text";
 
-// Runs the real migrations against a throwaway local D1 database. Wrangler
-// stores `--persist-to` data under v3/, where the platform proxy reads it.
-const stateDir = mkdtempSync(join(tmpdir(), "brain2-test-"));
-let proxy: Awaited<ReturnType<typeof getPlatformProxy<{ DB: D1Database }>>>;
+const getDb = useTestD1();
 let db: D1Database;
-
-beforeAll(async () => {
-	execFileSync("npx", ["wrangler", "d1", "migrations", "apply", "brain2", "--local", "--persist-to", stateDir], {
-		stdio: "ignore",
-	});
-	proxy = await getPlatformProxy<{ DB: D1Database }>({ persist: { path: join(stateDir, "v3") } });
-	db = proxy.env.DB;
-}, 60_000);
-
-afterAll(async () => {
-	await proxy?.dispose();
-	rmSync(stateDir, { recursive: true, force: true });
-});
-
-beforeEach(async () => {
-	await db.batch([db.prepare("DELETE FROM memories"), db.prepare("DELETE FROM pending_deletes")]);
+beforeEach(() => {
+	db = getDb();
 });
 
 const search = (query: string, prefix = "/") => searchMemories(db, toFtsQuery(query, "all")!, prefix, 10);

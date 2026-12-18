@@ -85,7 +85,16 @@ const pathSchema = z
 	.string()
 	.describe("Memory file path, e.g. '/people/sam.md'. Lowercase letters, digits, '-', '_' and '/', ending in '.md'.");
 
-export function registerMemoryTools(server: McpServer, db: D1Database, login: string | undefined) {
+/**
+ * Registers the memory tools. `onChange` is called with the path after every
+ * successful create, update or delete (used to start the GitHub backup sync).
+ */
+export function registerMemoryTools(
+	server: McpServer,
+	db: D1Database,
+	login: string | undefined,
+	onChange: (path: string) => void = () => {},
+) {
 	server.registerTool(
 		"list_memories",
 		{
@@ -177,6 +186,7 @@ export function registerMemoryTools(server: McpServer, db: D1Database, login: st
 					`Not found: ${path} does not exist, so version ${if_version} cannot match. Use if_version "new" to create it.`,
 				);
 			}
+			onChange(path);
 			const action = result.created ? "Created" : "Updated";
 			return ok(`${action} ${path} (now version ${result.version}).`);
 		}),
@@ -200,7 +210,9 @@ export function registerMemoryTools(server: McpServer, db: D1Database, login: st
 		guarded(login, async ({ path, old_str, new_str, if_version }) => {
 			const error = validatePath(path);
 			if (error) return fail(error);
-			return editOutcome(path, await editMemory(db, path, old_str, new_str, if_version));
+			const result = await editMemory(db, path, old_str, new_str, if_version);
+			if (result.ok) onChange(path);
+			return editOutcome(path, result);
 		}),
 	);
 
@@ -221,7 +233,9 @@ export function registerMemoryTools(server: McpServer, db: D1Database, login: st
 		guarded(login, async ({ path, content, if_version }) => {
 			const error = validatePath(path) ?? validateContent(content);
 			if (error) return fail(error);
-			return editOutcome(path, await appendMemory(db, path, content, if_version));
+			const result = await appendMemory(db, path, content, if_version);
+			if (result.ok) onChange(path);
+			return editOutcome(path, result);
 		}),
 	);
 
@@ -277,6 +291,7 @@ export function registerMemoryTools(server: McpServer, db: D1Database, login: st
 				if (result.kind === "conflict") return fail(conflictMessage(result.current));
 				return fail(`Not found: no memory file at ${path}.`);
 			}
+			onChange(path);
 			return ok(`Deleted ${path}.`);
 		}),
 	);
