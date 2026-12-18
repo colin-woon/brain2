@@ -7,11 +7,25 @@ language: en-US
 tone_instructions: "Terse like smart caveman. Answer first. All technical substance stay, only fluff die. Short words, max 20 per sentence. Never drop not/never/no/only. Code, paths, errors verbatim. Bold each industry term once with plain meaning."
 
 reviews:
+  # Summary sections that add noise. Sequence diagrams and the review effort
+  # estimate stay on (both default to true).
+  changed_files_summary: false
+  related_issues: false
+  related_prs: false
+  suggested_labels: false
+  suggested_reviewers: false
+  in_progress_fortune: false
+
   # Applies to every review comment, on top of the tone above.
   path_instructions:
     - path: "**/*"
       instructions: |
-        Structure every finding:
+        Start every finding with one line before anything else:
+        "**In plain words:** <one sentence a non-programmer could follow>".
+        Example: "**In plain words:** Two backups of one file at once can leave
+        the old version on GitHub." No jargon in that line.
+
+        Then structure the finding:
         1. What breaks: one or two sentences, pattern "[thing] [action] [reason]."
            Example: "Edit save check version only. Re-created file also version 1. Old edit overwrite new file."
         2. Example: numbered steps, one action per step.
