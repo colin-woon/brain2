@@ -30,7 +30,11 @@ export function useTestD1(): () => D1Database {
 	});
 
 	beforeEach(async () => {
-		await db!.batch([db!.prepare("DELETE FROM memories"), db!.prepare("DELETE FROM pending_deletes")]);
+		await db!.batch([
+			db!.prepare("DELETE FROM memories"),
+			db!.prepare("DELETE FROM pending_deletes"),
+			db!.prepare("DELETE FROM sync_locks"),
+		]);
 	});
 
 	return () => db!;

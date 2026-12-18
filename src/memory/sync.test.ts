@@ -2,7 +2,7 @@ import { Buffer } from "node:buffer";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestD1 } from "../test/d1";
 import { deleteMemory, editMemory, writeMemory } from "./store";
-import { backupFromEnv, type GitHubBackup, syncAll, syncFile, syncFileSafely } from "./sync";
+import { backupFromEnv, type GitHubBackup, MAX_FILES_PER_PASS, syncAll, syncFile, syncFileSafely } from "./sync";
 
 /** In-memory stand-in for the GitHub Contents API of one repo. */
 class FakeGitHub {
@@ -10,8 +10,12 @@ class FakeGitHub {
 	calls: { method: string; path: string; body?: { message: string; sha?: string } }[] = [];
 	/** When set, every request returns this status. */
 	failWith?: number;
+	/** Status for the repo itself; 404 simulates a token that cannot see it. */
+	repoStatus = 200;
 	/** Runs before a PUT is applied, to simulate a change in D1 during the push. */
 	beforePut?: () => Promise<void>;
+	/** Runs before a DELETE is applied, to simulate a change in D1 during the removal. */
+	beforeDelete?: () => Promise<void>;
 	private nextSha = 0;
 
 	addFile(path: string, content: string) {
@@ -21,9 +25,14 @@ class FakeGitHub {
 	}
 
 	fetch = (async (input: RequestInfo | URL, init?: RequestInit) => {
-		const path = decodeURIComponent(new URL(String(input)).pathname.replace("/repos/owner/backup/contents/", ""));
+		const { pathname } = new URL(String(input));
 		const method = init?.method ?? "GET";
 		const body = init?.body ? JSON.parse(String(init.body)) : undefined;
+		if (pathname === "/repos/owner/backup") {
+			this.calls.push({ method, path: "<repo>" });
+			return respond(this.failWith ?? this.repoStatus, {});
+		}
+		const path = decodeURIComponent(pathname.replace("/repos/owner/backup/contents/", ""));
 		this.calls.push({ method, path, body });
 		if (this.failWith) return respond(this.failWith, {});
 
@@ -40,6 +49,7 @@ class FakeGitHub {
 				return respond(file ? 200 : 201, { content: { sha } });
 			}
 			case "DELETE":
+				await this.beforeDelete?.();
 				if (!file) return respond(404, {});
 				if (body.sha !== file.sha) return respond(409, {});
 				this.files.delete(path);
@@ -119,7 +129,7 @@ describe("pushing files", () => {
 		expect(github.files.get("a.md")?.content).toBe("new file");
 	});
 
-	it("leaves the row pending if it changes during the push", async () => {
+	it("pushes again if the row changes during the push", async () => {
 		await writeMemory(db, "/a.md", "one", "new");
 		github.beforePut = async () => {
 			github.beforePut = undefined;
@@ -127,15 +137,13 @@ describe("pushing files", () => {
 		};
 		await syncFile(db, backup, "/a.md");
 
-		expect(github.files.get("a.md")?.content).toBe("one");
-		expect(await row("/a.md")).toMatchObject({ version: 2, sync_status: "pending" });
-
-		await syncFile(db, backup, "/a.md");
+		// The first push sent "one"; a second pass in the same sync sends "two".
+		expect(github.calls[0]).toMatchObject({ method: "PUT", body: { message: "brain2: update a.md (v1)" } });
 		expect(github.files.get("a.md")?.content).toBe("two");
-		expect(await row("/a.md")).toMatchObject({ sync_status: "synced" });
+		expect(await row("/a.md")).toMatchObject({ version: 2, sync_status: "synced" });
 	});
 
-	it("leaves the row pending if it is deleted and re-created at the same version during the push", async () => {
+	it("pushes again if the row is deleted and re-created at the same version during the push", async () => {
 		await writeMemory(db, "/a.md", "one", "new");
 		github.beforePut = async () => {
 			github.beforePut = undefined;
@@ -143,7 +151,8 @@ describe("pushing files", () => {
 			await writeMemory(db, "/a.md", "different", "new");
 		};
 		await syncFile(db, backup, "/a.md");
-		expect(await row("/a.md")).toMatchObject({ version: 1, sync_status: "pending" });
+		expect(github.files.get("a.md")?.content).toBe("different");
+		expect(await row("/a.md")).toMatchObject({ version: 1, sync_status: "synced" });
 	});
 
 	it("marks the row failed on an API error, and a later pass recovers", async () => {
@@ -182,7 +191,8 @@ describe("deleting files", () => {
 		await deleteMemory(db, "/a.md", 1);
 		await syncFile(db, backup, "/a.md");
 
-		expect(github.calls.map((c) => c.method)).toEqual(["GET"]);
+		// The 404 counts as "absent" only after the repo itself proves readable.
+		expect(github.calls.map((c) => `${c.method} ${c.path}`)).toEqual(["GET a.md", "GET <repo>"]);
 		expect(await pendingDeletes()).toEqual([]);
 	});
 
@@ -215,6 +225,36 @@ describe("deleting files", () => {
 		await syncFileSafely(db, backup, "/a.md");
 		expect(await pendingDeletes()).toEqual([{ path: "/a.md" }]);
 	});
+
+	it("keeps the pending delete when the token cannot see the repo", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		await deleteMemory(db, "/a.md", 1);
+		github.failWith = 404; // a private repo the token lost access to
+		await expect(syncFile(db, backup, "/a.md")).rejects.toThrow("404");
+		expect(await pendingDeletes()).toEqual([{ path: "/a.md" }]);
+
+		github.failWith = undefined;
+		await syncAll(db, backup);
+		expect(github.files.has("a.md")).toBe(false);
+		expect(await pendingDeletes()).toEqual([]);
+	});
+
+	it("pushes a file re-created while its removal was running", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await syncFile(db, backup, "/a.md");
+		await deleteMemory(db, "/a.md", 1);
+		github.beforeDelete = async () => {
+			github.beforeDelete = undefined;
+			await writeMemory(db, "/a.md", "back again", "new");
+			await syncFile(db, backup, "/a.md"); // lock held: returns without touching GitHub
+		};
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.files.get("a.md")?.content).toBe("back again");
+		expect(await row("/a.md")).toMatchObject({ sync_status: "synced" });
+		expect(await pendingDeletes()).toEqual([]);
+	});
 });
 
 describe("syncAll", () => {
@@ -231,6 +271,62 @@ describe("syncAll", () => {
 
 		expect(github.calls.map((c) => `${c.method} ${c.path}`).sort()).toEqual(["DELETE gone.md", "PUT new.md"]);
 		expect([...github.files.keys()].sort()).toEqual(["new.md", "synced.md"]);
+	});
+
+	it("rotates through files so ones that keep failing cannot block the rest", async () => {
+		// More failing files than one pass handles, all tried before.
+		const failing = Array.from({ length: MAX_FILES_PER_PASS + 1 }, (_, i) => `/fail${String(i).padStart(2, "0")}.md`);
+		for (const path of failing) await writeMemory(db, path, "x", "new");
+		github.failWith = 500;
+		for (const path of failing) await syncFileSafely(db, backup, path);
+		github.failWith = undefined;
+
+		await writeMemory(db, "/healthy.md", "h", "new");
+		github.calls = [];
+		await syncAll(db, backup);
+
+		// The untried file goes first; the rest of the pass takes the oldest attempts.
+		expect(github.calls[0].path).toBe("healthy.md");
+		expect(await row("/healthy.md")).toMatchObject({ sync_status: "synced" });
+		const pushed = new Set(github.calls.map((c) => c.path));
+		expect(pushed.size).toBe(MAX_FILES_PER_PASS);
+		expect(pushed.has(failing[failing.length - 1].slice(1))).toBe(false);
+
+		// The next pass reaches the file the first one left out.
+		await syncAll(db, backup);
+		expect(await row(failing[failing.length - 1])).toMatchObject({ sync_status: "synced" });
+	});
+});
+
+describe("locking", () => {
+	it("skips a sync while another holds the lock, and the holder sends the latest content", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		github.beforePut = async () => {
+			github.beforePut = undefined;
+			await editMemory(db, "/a.md", "one", "two", 1);
+			const before = github.calls.length;
+			await syncFile(db, backup, "/a.md");
+			expect(github.calls).toHaveLength(before);
+		};
+		await syncFile(db, backup, "/a.md");
+
+		expect(github.files.get("a.md")?.content).toBe("two");
+		expect(await row("/a.md")).toMatchObject({ version: 2, sync_status: "synced" });
+		expect((await db.prepare("SELECT * FROM sync_locks").all()).results).toEqual([]);
+	});
+
+	it("takes over an expired lock", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await db.prepare("INSERT INTO sync_locks (path, token, expires_at) VALUES ('/a.md', 'stale', 0)").run();
+		await syncFile(db, backup, "/a.md");
+		expect(github.files.get("a.md")?.content).toBe("one");
+	});
+
+	it("releases the lock when the sync fails", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		github.failWith = 500;
+		await syncFileSafely(db, backup, "/a.md");
+		expect((await db.prepare("SELECT * FROM sync_locks").all()).results).toEqual([]);
 	});
 });
 
