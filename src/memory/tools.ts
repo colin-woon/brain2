@@ -1,5 +1,6 @@
 import type { McpServer } from "@modelcontextprotocol/server";
 import { z } from "zod";
+import { cleanNotes } from "./commits";
 import { validateContent, validatePath, validatePrefix } from "./paths";
 import {
 	appendMemory,
@@ -12,6 +13,7 @@ import {
 	searchMemories,
 	writeMemory,
 } from "./store";
+import { backupStatus, type BackupStatus, type GitHubBackup, MAX_FILES_PER_PASS, type SyncSummary, syncAll } from "./sync";
 import { toFtsQuery } from "./text";
 
 /** The only GitHub login allowed to use the memory tools. */
@@ -85,14 +87,58 @@ const pathSchema = z
 	.string()
 	.describe("Memory file path, e.g. '/people/sam.md'. Lowercase letters, digits, '-', '_' and '/', ending in '.md'.");
 
+const changeNoteSchema = z
+	.string()
+	.min(1)
+	.max(1000)
+	.describe(
+		"What this change does, in a few words, for the backup history: e.g. 'change age to 31' or " +
+			"'add Sam's birthday'. Each line becomes one bullet in the backup commit, so put separate changes on separate lines.",
+	);
+
+/** Parses a change_note into commit bullets, or returns an error message. */
+function parseNote(note: string): { notes: string[] } | { error: string } {
+	const notes = cleanNotes(note);
+	return notes.length > 0 ? { notes } : { error: "change_note is empty: say in a few words what this change does." };
+}
+
+/** Formats sync_backup's reply: what the pass did (if it ran), then what is still waiting. */
+function statusReport(summary: SyncSummary | null, status: BackupStatus): string {
+	const lines: string[] = [];
+	if (summary) {
+		const done = summary.attempted - summary.failed;
+		lines.push(
+			summary.attempted === 0
+				? "Nothing to sync: every change was already backed up."
+				: `Synced ${done} of ${summary.attempted} file(s)${summary.failed ? `; ${summary.failed} failed and will be retried` : ""}.`,
+		);
+	}
+	const waiting = status.pending + status.failed + status.pendingDeletes;
+	if (waiting === 0) {
+		lines.push("Backup status: everything is backed up.");
+	} else {
+		lines.push(
+			`Backup status: ${status.pending} file(s) pending, ${status.failed} failed, ${status.pendingDeletes} deletion(s) waiting.`,
+		);
+		if (status.oldestUnsynced) lines.push(`Oldest change not backed up: ${status.oldestUnsynced}.`);
+		if (status.failedPaths.length) lines.push(`Failed: ${status.failedPaths.join(", ")}.`);
+		if (summary && summary.attempted === MAX_FILES_PER_PASS) {
+			lines.push("More remain than one pass handles: call sync_backup again to continue.");
+		}
+	}
+	return lines.join("\n");
+}
+
 /**
  * Registers the memory tools. `onChange` is called with the path after every
  * successful create, update or delete (used to start the GitHub backup sync).
+ * `backup` is null when the GitHub backup is not configured.
  */
 export function registerMemoryTools(
 	server: McpServer,
 	db: D1Database,
 	login: string | undefined,
+	backup: GitHubBackup | null,
 	onChange: (path: string) => void = () => {},
 ) {
 	server.registerTool(
@@ -168,6 +214,7 @@ export function registerMemoryTools(
 			inputSchema: z.object({
 				path: pathSchema,
 				content: z.string().describe("The full markdown content of the file."),
+				change_note: changeNoteSchema,
 				if_version: z
 					.union([z.number().int().positive(), z.literal("new")])
 					.optional()
@@ -176,10 +223,12 @@ export function registerMemoryTools(
 					),
 			}),
 		},
-		guarded(login, async ({ path, content, if_version }) => {
+		guarded(login, async ({ path, content, if_version, change_note }) => {
 			const error = validatePath(path) ?? validateContent(content);
 			if (error) return fail(error);
-			const result = await writeMemory(db, path, content, if_version);
+			const note = parseNote(change_note);
+			if ("error" in note) return fail(note.error);
+			const result = await writeMemory(db, path, content, if_version, undefined, note.notes);
 			if (!result.ok) {
 				if (result.kind === "conflict") return fail(conflictMessage(result.current));
 				return fail(
@@ -205,12 +254,15 @@ export function registerMemoryTools(
 				old_str: z.string().min(1).describe("The exact text to replace. Must occur exactly once in the file."),
 				new_str: z.string().describe("The replacement text."),
 				if_version: versionSchema,
+				change_note: changeNoteSchema,
 			}),
 		},
-		guarded(login, async ({ path, old_str, new_str, if_version }) => {
+		guarded(login, async ({ path, old_str, new_str, if_version, change_note }) => {
 			const error = validatePath(path);
 			if (error) return fail(error);
-			const result = await editMemory(db, path, old_str, new_str, if_version);
+			const note = parseNote(change_note);
+			if ("error" in note) return fail(note.error);
+			const result = await editMemory(db, path, old_str, new_str, if_version, note.notes);
 			if (result.ok) onChange(path);
 			return editOutcome(path, result);
 		}),
@@ -228,12 +280,15 @@ export function registerMemoryTools(
 				if_version: z
 					.union([z.number().int().positive(), z.literal("new")])
 					.describe('The version you last read (from read_memory), or "new" to create the file.'),
+				change_note: changeNoteSchema,
 			}),
 		},
-		guarded(login, async ({ path, content, if_version }) => {
+		guarded(login, async ({ path, content, if_version, change_note }) => {
 			const error = validatePath(path) ?? validateContent(content);
 			if (error) return fail(error);
-			const result = await appendMemory(db, path, content, if_version);
+			const note = parseNote(change_note);
+			if ("error" in note) return fail(note.error);
+			const result = await appendMemory(db, path, content, if_version, note.notes);
 			if (result.ok) onChange(path);
 			return editOutcome(path, result);
 		}),
@@ -280,19 +335,45 @@ export function registerMemoryTools(
 			inputSchema: z.object({
 				path: pathSchema,
 				if_version: versionSchema,
+				change_note: changeNoteSchema.describe(
+					"Why the file is being deleted, for the backup history: e.g. 'merge into people/sam.md'.",
+				),
 			}),
 			annotations: { destructiveHint: true },
 		},
-		guarded(login, async ({ path, if_version }) => {
+		guarded(login, async ({ path, if_version, change_note }) => {
 			const error = validatePath(path);
 			if (error) return fail(error);
-			const result = await deleteMemory(db, path, if_version);
+			const note = parseNote(change_note);
+			if ("error" in note) return fail(note.error);
+			const result = await deleteMemory(db, path, if_version, note.notes);
 			if (!result.ok) {
 				if (result.kind === "conflict") return fail(conflictMessage(result.current));
 				return fail(`Not found: no memory file at ${path}.`);
 			}
 			onChange(path);
 			return ok(`Deleted ${path}.`);
+		}),
+	);
+
+	server.registerTool(
+		"sync_backup",
+		{
+			description:
+				"Back up pending memory changes to the user's private GitHub repo now, and report the backup status. " +
+				"Changes are already backed up automatically, so use this only when the user asks to sync or to check the backup. " +
+				"Set status_only to just report what is not backed up yet.",
+			inputSchema: z.object({
+				status_only: z.boolean().default(false).describe("Only report the status; don't sync."),
+			}),
+		},
+		guarded(login, async ({ status_only }) => {
+			if (!backup) {
+				const status = await backupStatus(db);
+				return ok(`The GitHub backup is not configured on this server, so nothing was synced.\n${statusReport(null, status)}`);
+			}
+			const summary = status_only ? null : await syncAll(db, backup);
+			return ok(statusReport(summary, await backupStatus(db)));
 		}),
 	);
 }

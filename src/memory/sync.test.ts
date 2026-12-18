@@ -1,8 +1,16 @@
 import { Buffer } from "node:buffer";
 import { beforeEach, describe, expect, it } from "vitest";
 import { useTestD1 } from "../test/d1";
-import { deleteMemory, editMemory, writeMemory } from "./store";
-import { backupFromEnv, type GitHubBackup, MAX_FILES_PER_PASS, syncAll, syncFile, syncFileSafely } from "./sync";
+import { appendMemory, deleteMemory, editMemory, writeMemory } from "./store";
+import {
+	backupFromEnv,
+	backupStatus,
+	type GitHubBackup,
+	MAX_FILES_PER_PASS,
+	syncAll,
+	syncFile,
+	syncFileSafely,
+} from "./sync";
 
 /** In-memory stand-in for the GitHub Contents API of one repo. */
 class FakeGitHub {
@@ -84,7 +92,7 @@ describe("pushing files", () => {
 
 		expect(github.files.get("people/sam.md")?.content).toBe("# Sam");
 		expect(github.calls).toMatchObject([
-			{ method: "PUT", body: { message: "brain2: update people/sam.md (v1)" } },
+			{ method: "PUT", body: { message: "docs: add people/sam.md" } },
 		]);
 		expect(github.calls[0].body).not.toHaveProperty("sha");
 		expect(await row("/people/sam.md")).toEqual({ version: 1, synced_sha: "sha1", sync_status: "synced" });
@@ -138,7 +146,7 @@ describe("pushing files", () => {
 		await syncFile(db, backup, "/a.md");
 
 		// The first push sent "one"; a second pass in the same sync sends "two".
-		expect(github.calls[0]).toMatchObject({ method: "PUT", body: { message: "brain2: update a.md (v1)" } });
+		expect(github.calls[0]).toMatchObject({ method: "PUT", body: { message: "docs: add a.md" } });
 		expect(github.files.get("a.md")?.content).toBe("two");
 		expect(await row("/a.md")).toMatchObject({ version: 2, sync_status: "synced" });
 	});
@@ -160,7 +168,7 @@ describe("pushing files", () => {
 		github.failWith = 500;
 		await expect(syncFile(db, backup, "/a.md")).rejects.toThrow("500");
 		expect(await row("/a.md")).toMatchObject({ sync_status: "failed" });
-		await expect(syncFileSafely(db, backup, "/a.md")).resolves.toBeUndefined();
+		await expect(syncFileSafely(db, backup, "/a.md")).resolves.toBe(false);
 
 		github.failWith = undefined;
 		await syncAll(db, backup);
@@ -180,7 +188,7 @@ describe("deleting files", () => {
 
 		expect(github.calls[1]).toMatchObject({
 			method: "DELETE",
-			body: { sha: "sha1", message: "brain2: delete a.md" },
+			body: { sha: "sha1", message: "docs: remove a.md" },
 		});
 		expect(github.files.has("a.md")).toBe(false);
 		expect(await pendingDeletes()).toEqual([]);
@@ -353,5 +361,103 @@ describe("misconfiguration", () => {
 		await writeMemory(db, "/a.md", "one", "new");
 		github.failWith = 404;
 		await expect(syncFile(db, backup, "/a.md")).rejects.toThrow("404");
+	});
+});
+
+describe("commit messages", () => {
+	const messages = () => github.calls.filter((c) => c.method !== "GET").map((c) => c.body?.message);
+	const noteCount = async () =>
+		((await db.prepare("SELECT count(*) AS n FROM change_notes").first<{ n: number }>())?.n ?? 0);
+
+	it("turns the change notes into bullets, and edits made before a sync share one commit", async () => {
+		await writeMemory(db, "/profile.md", "age 30", "new", undefined, ["create profile"]);
+		await syncFile(db, backup, "/profile.md");
+		await editMemory(db, "/profile.md", "30", "31", 1, ["change age to 31"]);
+		await appendMemory(db, "/profile.md", "city: Penang", 2, ["add city"]);
+		await syncFile(db, backup, "/profile.md");
+
+		expect(messages()).toEqual([
+			"docs: add profile.md\n\n* create profile",
+			"docs: update profile.md\n\n* change age to 31\n* add city",
+		]);
+		expect(await noteCount()).toBe(0);
+	});
+
+	it("keeps notes added during a push for the next commit", async () => {
+		await writeMemory(db, "/a.md", "one", "new", undefined, ["create a"]);
+		github.beforePut = async () => {
+			github.beforePut = undefined;
+			await editMemory(db, "/a.md", "one", "two", 1, ["change one to two"]);
+		};
+		await syncFile(db, backup, "/a.md");
+
+		expect(messages()).toEqual(["docs: add a.md\n\n* create a", "docs: update a.md\n\n* change one to two"]);
+		expect(await noteCount()).toBe(0);
+	});
+
+	it("keeps the notes when the push fails", async () => {
+		await writeMemory(db, "/a.md", "one", "new", undefined, ["create a"]);
+		github.failWith = 500;
+		await syncFileSafely(db, backup, "/a.md");
+		expect(await noteCount()).toBe(1);
+
+		github.failWith = undefined;
+		await syncFile(db, backup, "/a.md");
+		expect(messages().pop()).toBe("docs: add a.md\n\n* create a");
+		expect(await noteCount()).toBe(0);
+	});
+
+	it("puts the delete note on the remove commit", async () => {
+		await writeMemory(db, "/a.md", "one", "new", undefined, ["create a"]);
+		await syncFile(db, backup, "/a.md");
+		await deleteMemory(db, "/a.md", 1, ["merge into b.md"]);
+		await syncFile(db, backup, "/a.md");
+
+		expect(messages().pop()).toBe("docs: remove a.md\n\n* merge into b.md");
+		expect(await noteCount()).toBe(0);
+	});
+
+	it("drops the notes of a file deleted before it was ever pushed", async () => {
+		await writeMemory(db, "/a.md", "one", "new", undefined, ["create a"]);
+		await deleteMemory(db, "/a.md", 1, ["typo in path"]);
+		await syncFile(db, backup, "/a.md");
+		expect(messages()).toEqual([]);
+		expect(await noteCount()).toBe(0);
+	});
+});
+
+describe("sync summary and status", () => {
+	it("reports what a pass did and what is still waiting", async () => {
+		await writeMemory(db, "/ok.md", "x", "new");
+		await writeMemory(db, "/bad.md", "y", "new");
+		await writeMemory(db, "/gone.md", "z", "new");
+		await deleteMemory(db, "/gone.md", 1);
+
+		let status = await backupStatus(db);
+		expect(status).toMatchObject({ pending: 2, failed: 0, pendingDeletes: 1, failedPaths: [] });
+		expect(status.oldestUnsynced).not.toBeNull();
+
+		github.failWith = 500;
+		await syncFileSafely(db, backup, "/bad.md");
+		github.failWith = undefined;
+		await syncFile(db, backup, "/ok.md");
+		status = await backupStatus(db);
+		expect(status).toMatchObject({ pending: 0, failed: 1, pendingDeletes: 1, failedPaths: ["/bad.md"] });
+
+		expect(await syncAll(db, backup)).toEqual({ attempted: 2, failed: 0 });
+		expect(await backupStatus(db)).toEqual({
+			pending: 0,
+			failed: 0,
+			pendingDeletes: 0,
+			oldestUnsynced: null,
+			failedPaths: [],
+		});
+		expect(await syncAll(db, backup)).toEqual({ attempted: 0, failed: 0 });
+	});
+
+	it("counts failed files in the summary", async () => {
+		await writeMemory(db, "/a.md", "x", "new");
+		github.failWith = 500;
+		expect(await syncAll(db, backup)).toEqual({ attempted: 1, failed: 1 });
 	});
 });

@@ -7,16 +7,23 @@ import { backupFromEnv, syncAll, syncFileSafely } from "./memory/sync";
 import { registerMemoryTools } from "./memory/tools";
 import type { Props } from "./utils";
 
+/** Sent to clients on connect, so every AI uses the memory the same way. */
+const INSTRUCTIONS = [
+	"brain2 is the user's personal memory, shared by every AI they use (Claude, ChatGPT, Gemini and others).",
+	"It holds markdown files addressed by path, one file per subject, e.g. /profile.md or /people/sam.md.",
+	"Call list_memories at the start of a conversation, and read the files that look relevant before answering about the user.",
+	"Save durable facts as they come up. Read a file before changing it and pass its version as if_version.",
+	"Every change needs a change_note: a few words on what changed (e.g. 'change age to 31'). It becomes a bullet in the backup history.",
+	"Changes are backed up to a private GitHub repo automatically; call sync_backup only when the user asks to sync or check the backup.",
+].join("\n");
+
 function createServer() {
-	const server = new McpServer({
-		name: "brain2",
-		version: "1.0.0",
-	});
+	const server = new McpServer({ name: "brain2", version: "1.0.0" }, { instructions: INSTRUCTIONS });
 	// Context from the auth process, encrypted and stored in the auth token.
 	const props = getMcpAuthContext()?.props as Props | undefined;
-	registerMemoryTools(server, env.DB, props?.login, (path) => {
+	const backup = backupFromEnv(env);
+	registerMemoryTools(server, env.DB, props?.login, backup, (path) => {
 		// Mirror the change to GitHub after the response; the cron pass retries failures.
-		const backup = backupFromEnv(env);
 		if (backup) waitUntil(syncFileSafely(env.DB, backup, path));
 	});
 	return server;
