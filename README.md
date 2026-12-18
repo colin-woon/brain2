@@ -1,162 +1,274 @@
-# Model Context Protocol (MCP) Server + Github OAuth
+# brain2
 
-This is a [Model Context Protocol (MCP)](https://modelcontextprotocol.io/introduction) server that supports remote MCP connections, with Github OAuth built-in.
+My second brain for every AI I use. brain2 is a remote [MCP](https://modelcontextprotocol.io/) server on Cloudflare Workers that Claude, ChatGPT, Gemini and any other MCP client can connect to. They all read and write the same set of markdown notes about me, so what I tell one AI, the others know too.
 
-> [!IMPORTANT]
-> Before you deploy, set `MCP_RESOURCE` in `wrangler.jsonc` to the URL MCP clients connect to, for example `https://<worker-name>.<your-subdomain>.workers.dev/mcp`. [Workers OAuth Provider](https://github.com/cloudflare/workers-oauth-provider) binds every token to that URL. The default value works for local development.
+- **Plain markdown files**, addressed by path: `/profile.md`, `/people/sam.md`, `/projects/brain2.md`.
+- **The AI decides** what to save and where. The server is simple storage plus search: no embeddings, no auto-categorizing.
+- **Cloudflare D1** is the source of truth: strongly consistent, with full-text search (SQLite FTS5).
+- **Every change is backed up** as a readable commit in a private GitHub repo.
+- **Single user.** Sign-in is through GitHub OAuth, and only one GitHub login may use the tools.
 
-You can deploy it to your own Cloudflare account, and after you create your own Github OAuth client app, you'll have a fully functional remote MCP server that you can build off. Users will be able to connect to your MCP server by signing in with their GitHub account.
+The design brief and build phases are in [docs/project-overview.md](docs/project-overview.md).
 
-You can use this as a reference example for how to integrate other OAuth providers with an MCP server deployed to Cloudflare, using the [`workers-oauth-provider` library](https://github.com/cloudflare/workers-oauth-provider).
+## Architecture
 
-The MCP server (powered by [Cloudflare Workers](https://developers.cloudflare.com/workers/)):
+```mermaid
+flowchart LR
+    subgraph Clients["AI clients"]
+        C1[Claude]
+        C2[ChatGPT]
+        C3[Gemini / others]
+    end
 
-- Acts as OAuth _Server_ to your MCP clients
-- Acts as OAuth _Client_ to your _real_ OAuth server (in this case, GitHub)
+    subgraph Worker["Cloudflare Worker: brain2"]
+        OAuth["OAuthProvider<br/>/authorize /token /register"]
+        MCP["McpServer at /mcp<br/>memory tools + login allowlist"]
+        Sync["Backup sync<br/>src/memory/sync.ts"]
+        Cron(["Cron, every 15 min"])
+    end
 
-> [!WARNING]
-> This is a demo template designed to help you get started quickly. While we have implemented several security controls, **you must implement all preventive and defense-in-depth security measures before deploying to production**. Please review our comprehensive security guide: [Securing MCP Servers](https://github.com/cloudflare/agents/blob/main/docs/securing-mcp-servers.md)
+    GH["GitHub OAuth<br/>(sign-in only)"]
+    KV[("KV: OAUTH_KV<br/>tokens, client approvals")]
+    D1[("D1: brain2<br/>memories, FTS index,<br/>change notes, sync state")]
+    Repo[("Private repo<br/>brain2-memory")]
 
-## Getting Started
-
-Clone the repo directly & install dependencies: `npm install`.
-
-Alternatively, you can use the command line below to get the remote MCP Server created on your local machine:
-
-```bash
-npm create cloudflare@latest -- my-mcp-server --template=cloudflare/ai/demos/remote-mcp-github-oauth
+    Clients -- "MCP over HTTP + OAuth token" --> OAuth
+    OAuth --> MCP
+    OAuth <--> GH
+    OAuth <--> KV
+    MCP <--> D1
+    MCP -- "waitUntil after each change<br/>or sync_backup" --> Sync
+    Cron --> Sync
+    Sync <--> D1
+    Sync -- "Contents API commits<br/>(fine-grained token)" --> Repo
 ```
 
-### For Production
+The backup is a **one-way mirror** (D1 → GitHub). AIs never read from GitHub, and edits made directly in the backup repo are overwritten by D1.
 
-Create a new [GitHub OAuth App](https://docs.github.com/en/apps/oauth-apps/building-oauth-apps/creating-an-oauth-app):
+### How a change flows
 
-- For the Homepage URL, specify `https://mcp-github-oauth.<your-subdomain>.workers.dev`
-- For the Authorization callback URL, specify `https://mcp-github-oauth.<your-subdomain>.workers.dev/callback`
-- Note your Client ID and generate a Client secret.
-- Set secrets via Wrangler
+```mermaid
+sequenceDiagram
+    autonumber
+    participant AI as AI client
+    participant T as Memory tool
+    participant D1 as D1
+    participant S as Sync
+    participant GH as brain2-memory repo
 
-```bash
-wrangler secret put GITHUB_CLIENT_ID
-wrangler secret put GITHUB_CLIENT_SECRET
-wrangler secret put COOKIE_ENCRYPTION_KEY # add any random string here e.g. openssl rand -hex 32
+    AI->>T: edit_memory(path, old_str, new_str, if_version, change_note)
+    T->>T: check login allowlist, path, change_note
+    T->>D1: one batch: update the file if the version matches,<br/>save the change notes
+    alt version changed since the AI read it
+        D1-->>T: no row updated
+        T-->>AI: conflict, with the current content and version
+    else saved
+        T-->>AI: Updated (now version N)
+        T-)S: waitUntil: sync this path (after the response)
+        S->>D1: take the path's sync lock
+        S->>D1: read notes, then current content
+        S->>GH: PUT contents: "docs: update <path>" + note bullets
+        GH-->>S: new blob sha
+        S->>D1: store sha, mark synced, clear those notes, release lock
+    end
+    Note over S,GH: If GitHub fails, the file is marked failed.<br/>The cron pass or sync_backup retries it.
 ```
 
-> [!IMPORTANT]
-> When you create the first secret, Wrangler will ask if you want to create a new Worker. Submit "Y" to create a new Worker and save the secret.
+Several quick edits to one file before a sync land in one commit, with one bullet per change.
 
-#### Set up a KV namespace
+### Sign-in
 
-- Create the KV namespace:
-  `wrangler kv namespace create "OAUTH_KV"`
-- Update the Wrangler file with the KV ID
+```mermaid
+sequenceDiagram
+    participant AI as AI client
+    participant W as brain2 Worker
+    participant GH as GitHub
 
-#### Deploy & Test
-
-Deploy the MCP server to make it available on your workers.dev domain
-` wrangler deploy`
-
-Test the remote server using [Inspector](https://modelcontextprotocol.io/docs/tools/inspector):
-
-```
-npx @modelcontextprotocol/inspector@latest
-```
-
-Enter `https://mcp-github-oauth.<your-subdomain>.workers.dev/mcp` and hit connect. Once you go through the authentication flow, you'll see the Tools working:
-
-<img width="640" alt="image" src="https://github.com/user-attachments/assets/7973f392-0a9d-4712-b679-6dd23f824287" />
-
-You now have a remote MCP server deployed!
-
-### Access Control
-
-This MCP server uses GitHub OAuth for authentication. All authenticated GitHub users can access basic tools like "add" and "userInfoOctokit".
-
-The "generateImage" tool is restricted to specific GitHub users listed in the `ALLOWED_USERNAMES` configuration:
-
-```typescript
-// Add GitHub usernames for image generation access
-const ALLOWED_USERNAMES = new Set(["yourusername", "teammate1"]);
+    AI->>W: connect to /mcp (no token)
+    W-->>AI: 401 + OAuth metadata
+    AI->>W: /register, then /authorize
+    W->>AI: approval page
+    AI->>GH: sign in with GitHub (scope read:user)
+    GH->>W: /callback with code
+    W->>GH: exchange code, read the user's login
+    W-->>AI: auth code, then /token gives an access token<br/>bound to MCP_RESOURCE, login stored in its props
+    AI->>W: MCP calls with the token
 ```
 
-### Access the remote MCP server from Claude Desktop
+Any GitHub user can finish sign-in, but every memory tool checks the login against `ALLOWED_LOGIN` in [src/memory/tools.ts](src/memory/tools.ts) and refuses everyone else.
 
-Open Claude Desktop and navigate to Settings -> Developer -> Edit Config. This opens the configuration file that controls which MCP servers Claude can access.
+## Tools
 
-Replace the content with the following configuration. Once you restart Claude Desktop, a browser window will open showing your OAuth login page. Complete the authentication flow to grant Claude access to your MCP server. After you grant access, the tools will become available for you to use.
+| Tool | What it does |
+|---|---|
+| `list_memories` | Lists saved files (path, size, last update) under a prefix. AIs call it first. |
+| `read_memory` | Reads one file or up to 20, with each file's `version`. |
+| `write_memory` | Creates or replaces a whole file. |
+| `edit_memory` | Replaces one exact passage in a file. |
+| `append_memory` | Adds text to the end of a file. |
+| `delete_memory` | Deletes a file. |
+| `search_memories` | Full-text search over paths and content, with snippets. |
+| `sync_backup` | Backs up pending changes now and reports the backup status. |
+
+- Changes take `if_version` (the version the AI last read). If another AI changed the file since, the change is rejected and the current content comes back so the AI can merge and retry.
+- Changes take a required `change_note`, such as `change age to 31`. It becomes a bullet in the backup commit.
+- Errors come back as readable messages the AI can act on, not stack traces.
+- On connect, the server sends instructions telling every client how to use the memory.
+
+## Data model
+
+```mermaid
+erDiagram
+    memories {
+        TEXT path PK "e.g. /people/sam.md"
+        TEXT content "markdown, up to ~100 KB"
+        TEXT created_at
+        TEXT updated_at
+        INTEGER version "optimistic concurrency"
+        TEXT synced_sha "GitHub blob sha"
+        TEXT sync_status "pending, synced or failed"
+        TEXT sync_attempted_at
+    }
+    memories_fts {
+        TEXT path
+        TEXT content "FTS5, kept in step by triggers"
+    }
+    change_notes {
+        INTEGER id PK
+        TEXT path
+        TEXT note "one commit bullet"
+        TEXT created_at
+    }
+    pending_deletes {
+        TEXT path PK
+        TEXT sha
+        TEXT deleted_at
+        TEXT attempted_at
+    }
+    sync_locks {
+        TEXT path PK
+        TEXT token
+        INTEGER expires_at
+    }
+    memories ||--|| memories_fts : "indexed as"
+    memories ||--o{ change_notes : "not yet committed"
+    memories ||--o| sync_locks : "while syncing"
+```
+
+`pending_deletes` holds files deleted in D1 whose removal still has to reach GitHub. The schema lives in [migrations/](migrations/).
+
+## The backup repo
+
+Each change becomes one commit in the private `brain2-memory` repo. The repo has the same file layout as the memory, minus the leading `/`. Commits read like this one:
 
 ```
-{
-  "mcpServers": {
-    "math": {
-      "command": "npx",
-      "args": [
-        "mcp-remote",
-        "https://mcp-github-oauth.<your-subdomain>.workers.dev/mcp"
-      ]
+docs: update people/sam.md
+
+* add Sam's birthday
+* change role to team lead
+```
+
+The subject is `docs: add`, `docs: update` or `docs: remove` plus the path. Clone the repo to browse the history; local edits there are not synced back.
+
+## Run your own
+
+You need a Cloudflare account and a GitHub account.
+
+1. **GitHub OAuth app** ([create one](https://github.com/settings/developers)) for sign-in:
+   - Homepage URL: `https://<worker-name>.<your-subdomain>.workers.dev`
+   - Callback URL: `https://<worker-name>.<your-subdomain>.workers.dev/callback`
+2. **Cloudflare resources**, then put their ids in [wrangler.jsonc](wrangler.jsonc):
+   ```bash
+   npx wrangler kv namespace create OAUTH_KV
+   ```
+   ```bash
+   npx wrangler d1 create brain2
+   ```
+3. **Config** in `wrangler.jsonc`:
+   - `MCP_RESOURCE`: the URL clients connect to, `https://<worker>.<subdomain>.workers.dev/mcp`. Every token is bound to it.
+   - `GITHUB_BACKUP_REPO`: `owner/name` of an empty private repo for the backup.
+4. **Allowlist**: set `ALLOWED_LOGIN` in [src/memory/tools.ts](src/memory/tools.ts) to your GitHub login.
+5. **Secrets**:
+   ```bash
+   npx wrangler secret put GITHUB_CLIENT_ID
+   ```
+   ```bash
+   npx wrangler secret put GITHUB_CLIENT_SECRET
+   ```
+   ```bash
+   npx wrangler secret put COOKIE_ENCRYPTION_KEY
+   ```
+   ```bash
+   npx wrangler secret put GITHUB_BACKUP_TOKEN
+   ```
+   `COOKIE_ENCRYPTION_KEY` is any random string (`openssl rand -hex 32`). `GITHUB_BACKUP_TOKEN` is a [fine-grained token](https://github.com/settings/personal-access-tokens) for the backup repo only, with **Contents: read and write**. Without it, the backup is skipped.
+6. **Deploy**: connect the repo to [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) and have its build run the tests, apply the remote D1 migrations (`npx wrangler d1 migrations apply brain2 --remote`), then `npx wrangler deploy`. Every merge to `main` then deploys.
+
+## Connect a client
+
+The server URL is your `MCP_RESOURCE`, e.g. `https://brain2.<subdomain>.workers.dev/mcp`.
+
+- **Claude** (web, desktop, mobile): Settings → Connectors → Add custom connector, paste the URL, then sign in with GitHub.
+- **ChatGPT, Gemini and others**: add it as a remote MCP server or connector the same way, wherever the client supports one.
+- **Clients without remote MCP or OAuth**: use [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) as a local adapter:
+  ```json
+  {
+    "mcpServers": {
+      "brain2": { "command": "npx", "args": ["mcp-remote", "https://brain2.<subdomain>.workers.dev/mcp"] }
     }
   }
-}
+  ```
+
+Then ask the AI something like "what do you know about me?" and it should call `list_memories`.
+
+## Local development
+
+1. Create a second GitHub OAuth app with Homepage `http://localhost:8788` and callback `http://localhost:8788/callback`.
+2. Copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` and fill it in (it is gitignored).
+3. Set up the local database and start the server on port 8788:
+   ```bash
+   npx wrangler d1 migrations apply brain2 --local
+   ```
+   ```bash
+   npm run dev
+   ```
+4. Connect the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) to `http://localhost:8788/mcp`:
+   ```bash
+   npx @modelcontextprotocol/inspector@latest
+   ```
+
+Tests run against a throwaway local D1 with the real migrations, and a fake GitHub API:
+
+```bash
+npm test
 ```
 
-Once the Tools (under 🔨) show up in the interface, you can ask Claude to use them. For example: "Could you use the math tool to add 23 and 19?". Claude should invoke the tool and show the result generated by the MCP server.
-
-### For Local Development
-
-If you'd like to iterate and test your MCP server, you can do so in local development. This will require you to create another OAuth App on GitHub:
-
-- For the Homepage URL, specify `http://localhost:8788`
-- For the Authorization callback URL, specify `http://localhost:8788/callback`
-- Note your Client ID and generate a Client secret.
-- Create a `.dev.vars` file in your project root with:
-
-```
-GITHUB_CLIENT_ID=your_development_github_client_id
-GITHUB_CLIENT_SECRET=your_development_github_client_secret
-COOKIE_ENCRYPTION_KEY=your_random_32_byte_hex_value
+```bash
+npm run type-check
 ```
 
-#### Develop & Test
+## Project layout
 
-Run the server locally to make it available at `http://localhost:8788`
-`wrangler dev`
+```
+src/
+  index.ts               Worker entry: OAuth provider, MCP server, cron handler
+  github-handler.ts      GitHub sign-in (/authorize, /callback)
+  workers-oauth-utils.ts OAuth state, CSRF and approval dialog helpers
+  memory/
+    tools.ts             MCP tool definitions and the login allowlist
+    store.ts             D1 reads and writes, version checks, change notes
+    sync.ts              D1 → GitHub backup, locks, status
+    commits.ts           Backup commit messages
+    paths.ts             Path and content validation
+    text.ts              Edit, append and search-query helpers
+migrations/              D1 schema, applied in order
+docs/project-overview.md Design brief and build phases
+```
 
-To test the local server, enter `http://localhost:8788/mcp` into Inspector and hit connect. Once you follow the prompts, you'll be able to "List Tools".
+## Contributing
 
-#### Using Claude and other MCP Clients
+This is a personal project. `main` is protected; changes go through pull requests, and merging one deploys it. See [AGENTS.md](AGENTS.md) for the commit and branch rules.
 
-When using Claude to connect to your remote MCP server, you may see some error messages. This is because Claude Desktop doesn't yet support remote MCP servers, so it sometimes gets confused. To verify whether the MCP server is connected, hover over the 🔨 icon in the bottom right corner of Claude's interface. You should see your tools available there.
+## Credits
 
-#### Using Cursor and other MCP Clients
-
-To connect Cursor with your MCP server, choose `Type`: "Command" and in the `Command` field, combine the command and args fields into one (e.g. `npx mcp-remote https://<your-worker-name>.<your-subdomain>.workers.dev/mcp`).
-
-If your MCP client cannot complete OAuth for a remote server directly, use `mcp-remote` as a local STDIO adapter.
-
-You can connect your MCP server to other MCP clients like Windsurf by opening the client's configuration file, adding the same JSON that was used for the Claude setup, and restarting the MCP client.
-
-## How does it work?
-
-#### OAuth Provider
-
-The OAuth Provider library serves as a complete OAuth 2.1 server implementation for Cloudflare Workers. It handles the complexities of the OAuth flow, including token issuance, validation, and management. In this project, it plays the dual role of:
-
-- Authenticating MCP clients that connect to your server
-- Managing the connection to GitHub's OAuth services
-- Securely storing tokens and authentication state in KV storage
-
-#### Stateless MCP
-
-The MCP SDK v2 server uses a stateless Streamable HTTP handler, providing:
-
-- A fresh MCP server instance for each request
-- Access to authenticated user information via `getMcpAuthContext()`
-- Support for conditional tool availability based on user identity
-
-#### MCP Remote
-
-For clients that do not support remote MCP servers or OAuth directly, `mcp-remote` runs as a local STDIO adapter. It:
-
-- Bridges local STDIO clients to the remote Streamable HTTP endpoint
-- Opens the browser-based OAuth flow
-- Forwards MCP requests and responses between the client and server
+Started from Cloudflare's [remote MCP server with GitHub OAuth](https://github.com/cloudflare/ai/tree/main/demos/remote-mcp-github-oauth) template, using [`workers-oauth-provider`](https://github.com/cloudflare/workers-oauth-provider) and the [MCP TypeScript SDK](https://github.com/modelcontextprotocol/typescript-sdk).
