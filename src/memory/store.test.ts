@@ -149,3 +149,36 @@ describe("searchMemories", () => {
 		expect(await search("soy")).toEqual([]);
 	});
 });
+
+describe("change notes", () => {
+	const notes = async () =>
+		(await db.prepare("SELECT path, note FROM change_notes ORDER BY id").all<{ path: string; note: string }>()).results;
+
+	it("stores notes with each successful change", async () => {
+		await writeMemory(db, "/a.md", "one", "new", undefined, ["create a"]);
+		await editMemory(db, "/a.md", "one", "two", 1, ["change one to two"]);
+		await appendMemory(db, "/a.md", "three", 2, ["add three", "and more"]);
+		await writeMemory(db, "/a.md", "four", undefined, undefined, ["replace all"]);
+		await deleteMemory(db, "/a.md", 4, ["no longer needed"]);
+		expect((await notes()).map((n) => n.note)).toEqual([
+			"create a",
+			"change one to two",
+			"add three",
+			"and more",
+			"replace all",
+			"no longer needed",
+		]);
+	});
+
+	it("stores no notes when a change is rejected", async () => {
+		await writeMemory(db, "/a.md", "one", "new");
+		await writeMemory(db, "/a.md", "dup", "new", undefined, ["rejected create"]);
+		await writeMemory(db, "/a.md", "stale", 9, undefined, ["rejected write"]);
+		await writeMemory(db, "/missing.md", "x", 1, undefined, ["rejected missing"]);
+		await editMemory(db, "/a.md", "one", "two", 9, ["rejected edit"]);
+		await editMemory(db, "/a.md", "nope", "two", 1, ["rejected match"]);
+		await appendMemory(db, "/a.md", "more", 9, ["rejected append"]);
+		await deleteMemory(db, "/a.md", 9, ["rejected delete"]);
+		expect(await notes()).toEqual([]);
+	});
+});

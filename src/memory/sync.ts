@@ -5,6 +5,7 @@
  */
 
 import { Buffer } from "node:buffer";
+import { commitMessage } from "./commits";
 
 export type GitHubBackup = {
 	/** Fine-grained token with Contents read & write on `repo` only. */
@@ -58,6 +59,9 @@ export async function syncFile(db: D1Database, backup: GitHubBackup, path: strin
 /** One sync step for a locked path. Returns true if it pushed or removed anything. */
 async function syncOnce(db: D1Database, backup: GitHubBackup, path: string): Promise<boolean> {
 	const now = new Date().toISOString();
+	// Notes first: each is saved with its change, so the content read next
+	// already holds every change these notes describe.
+	const notes = await readNotes(db, path);
 	const row = await db
 		.prepare("SELECT content, version, synced_sha, sync_status FROM memories WHERE path = ?")
 		.bind(path)
@@ -66,7 +70,7 @@ async function syncOnce(db: D1Database, backup: GitHubBackup, path: string): Pro
 	if (row) {
 		if (row.sync_status === "synced") return false;
 		await db.prepare("UPDATE memories SET sync_attempted_at = ? WHERE path = ?").bind(now, path).run();
-		await pushFile(db, backup, path, row);
+		await pushFile(db, backup, path, row, notes);
 		return true;
 	}
 
@@ -76,8 +80,24 @@ async function syncOnce(db: D1Database, backup: GitHubBackup, path: string): Pro
 		.first<{ sha: string | null; deleted_at: string }>();
 	if (!pending) return false;
 	await db.prepare("UPDATE pending_deletes SET attempted_at = ? WHERE path = ?").bind(now, path).run();
-	await removeFile(db, backup, path, pending);
+	await removeFile(db, backup, path, pending, notes);
 	return true;
+}
+
+type Notes = { texts: string[]; lastId: number };
+
+/** The file's change notes not yet in a commit, oldest first. */
+async function readNotes(db: D1Database, path: string): Promise<Notes> {
+	const { results } = await db
+		.prepare("SELECT id, note FROM change_notes WHERE path = ? ORDER BY id")
+		.bind(path)
+		.all<{ id: number; note: string }>();
+	return { texts: results.map((r) => r.note), lastId: results.length ? results[results.length - 1].id : 0 };
+}
+
+/** Drops the notes a commit carried; notes added since stay for the next one. */
+function clearNotes(db: D1Database, path: string, notes: Notes) {
+	return db.prepare("DELETE FROM change_notes WHERE path = ? AND id <= ?").bind(path, notes.lastId);
 }
 
 /** Takes the path's sync lock if it is free or expired. Returns true if taken. */
@@ -100,7 +120,7 @@ async function acquireLock(db: D1Database, path: string, token: string): Promise
  * Files never tried come first, then the least recently tried, so files that
  * keep failing cannot crowd out the rest.
  */
-export async function syncAll(db: D1Database, backup: GitHubBackup): Promise<void> {
+export async function syncAll(db: D1Database, backup: GitHubBackup): Promise<SyncSummary> {
 	const { results } = await db
 		.prepare(
 			`SELECT path FROM (
@@ -112,19 +132,56 @@ export async function syncAll(db: D1Database, backup: GitHubBackup): Promise<voi
 		)
 		.bind(MAX_FILES_PER_PASS)
 		.all<{ path: string }>();
+	let failed = 0;
 	for (const { path } of results) {
-		await syncFileSafely(db, backup, path);
+		if (!(await syncFileSafely(db, backup, path))) failed++;
 	}
+	return { attempted: results.length, failed };
 }
 
-/** Like syncFile, but logs failures instead of throwing (for waitUntil and cron). */
-export async function syncFileSafely(db: D1Database, backup: GitHubBackup, path: string) {
+export type SyncSummary = {
+	/** Files the pass tried (at most MAX_FILES_PER_PASS). */
+	attempted: number;
+	/** Of those, files whose sync threw. */
+	failed: number;
+};
+
+export type BackupStatus = {
+	pending: number;
+	failed: number;
+	pendingDeletes: number;
+	/** updated_at of the oldest file not yet backed up, or null if none. */
+	oldestUnsynced: string | null;
+	/** Up to 10 files whose last sync failed. */
+	failedPaths: string[];
+};
+
+/** Counts what is not backed up yet. Reads D1 only; never calls GitHub. */
+export async function backupStatus(db: D1Database): Promise<BackupStatus> {
+	const [counts, failedRows] = await db.batch([
+		db.prepare(
+			`SELECT
+			   (SELECT count(*) FROM memories WHERE sync_status = 'pending') AS pending,
+			   (SELECT count(*) FROM memories WHERE sync_status = 'failed') AS failed,
+			   (SELECT count(*) FROM pending_deletes) AS pendingDeletes,
+			   (SELECT min(updated_at) FROM memories WHERE sync_status != 'synced') AS oldestUnsynced`,
+		),
+		db.prepare("SELECT path FROM memories WHERE sync_status = 'failed' ORDER BY path LIMIT 10"),
+	]);
+	const c = counts.results[0] as Omit<BackupStatus, "failedPaths">;
+	return { ...c, failedPaths: (failedRows.results as { path: string }[]).map((r) => r.path) };
+}
+
+/** Like syncFile, but logs failures instead of throwing (for waitUntil and cron). Returns false on failure. */
+export async function syncFileSafely(db: D1Database, backup: GitHubBackup, path: string): Promise<boolean> {
 	try {
 		await syncFile(db, backup, path);
+		return true;
 	} catch (error) {
 		// Status or error type only: never memory content or the token.
 		const reason = error instanceof GitHubError ? error.status : error instanceof Error ? error.name : "unknown";
 		console.error(`backup sync failed for ${path}: ${reason}`);
+		return false;
 	}
 }
 
@@ -133,8 +190,9 @@ async function pushFile(
 	backup: GitHubBackup,
 	path: string,
 	row: { content: string; version: number; synced_sha: string | null },
+	notes: Notes,
 ) {
-	const message = `brain2: update ${path.slice(1)} (v${row.version})`;
+	const message = commitMessage(row.synced_sha ? "update" : "add", path, notes.texts);
 	let sha: string | null;
 	try {
 		sha = await putContents(backup, path, row.content, row.synced_sha, message);
@@ -151,15 +209,20 @@ async function pushFile(
 		throw error;
 	}
 
-	// Mark synced only if the row still holds what was pushed. If it changed
-	// during the push it stays pending, and the next sync pushes the new content.
-	await db
-		.prepare(
-			`UPDATE memories SET synced_sha = ?, sync_status = 'synced'
-			 WHERE path = ? AND version = ? AND content = ?`,
-		)
-		.bind(sha, path, row.version, row.content)
-		.run();
+	// Store the new sha either way: it is what GitHub now holds. Mark synced only
+	// if the row still holds what was pushed. If it changed during the push it
+	// stays pending, and the next sync pushes the new content with the notes
+	// added since. The notes read before this push are in this commit.
+	await db.batch([
+		db
+			.prepare(
+				`UPDATE memories SET synced_sha = ?1,
+				   sync_status = CASE WHEN version = ?3 AND content = ?4 THEN 'synced' ELSE sync_status END
+				 WHERE path = ?2`,
+			)
+			.bind(sha, path, row.version, row.content),
+		clearNotes(db, path, notes),
+	]);
 }
 
 async function removeFile(
@@ -167,18 +230,20 @@ async function removeFile(
 	backup: GitHubBackup,
 	path: string,
 	pending: { sha: string | null; deleted_at: string },
+	notes: Notes,
 ) {
-	const message = `brain2: delete ${path.slice(1)}`;
+	const message = commitMessage("remove", path, notes.texts);
 	let sha = pending.sha ?? (await getSha(backup, path));
 	if (sha && !(await deleteContents(backup, path, sha, message))) {
 		sha = await getSha(backup, path);
 		if (sha && !(await deleteContents(backup, path, sha, message))) throw new GitHubError(409);
 	}
 	// Keep a newer pending delete for the same path, if one was recorded meanwhile.
-	await db
-		.prepare("DELETE FROM pending_deletes WHERE path = ? AND deleted_at = ?")
-		.bind(path, pending.deleted_at)
-		.run();
+	// The notes go too: they were in the commit, or the file never reached GitHub.
+	await db.batch([
+		db.prepare("DELETE FROM pending_deletes WHERE path = ? AND deleted_at = ?").bind(path, pending.deleted_at),
+		clearNotes(db, path, notes),
+	]);
 }
 
 /** Creates or updates a file. Returns the new blob sha, or null if `sha` is stale. */

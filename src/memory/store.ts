@@ -77,9 +77,24 @@ export async function readMemories(
 }
 
 /**
+ * Saves the change's notes (commit bullets for the backup) in the same batch
+ * as the change, only if the statement just before it changed a row: a
+ * rejected write leaves no notes behind.
+ */
+function insertNotesIfChanged(db: D1Database, path: string, notes: string[], now: string) {
+	return db
+		.prepare(
+			`INSERT INTO change_notes (path, note, created_at)
+			 SELECT ?1, value, ?2 FROM json_each(?3) WHERE changes() > 0`,
+		)
+		.bind(path, now, JSON.stringify(notes));
+}
+
+/**
  * With a numeric `ifVersion`, `expectedContent` also requires the stored content
  * to be unchanged. A file deleted and re-created at the same path restarts at
  * version 1, so the version alone cannot tell it apart from the old file.
+ * `notes` describe the change for the backup commit.
  */
 export async function writeMemory(
 	db: D1Database,
@@ -87,54 +102,57 @@ export async function writeMemory(
 	content: string,
 	ifVersion?: IfVersion,
 	expectedContent?: string,
+	notes: string[] = [],
 ): Promise<WriteResult> {
 	const now = new Date().toISOString();
-	let row: { version: number } | null;
+	let write: D1PreparedStatement;
 
 	if (ifVersion === undefined) {
 		// Unconditional create-or-replace.
-		row = await db
+		write = db
 			.prepare(
 				`INSERT INTO memories (path, content, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
 				 ON CONFLICT(path) DO UPDATE SET content = excluded.content, updated_at = excluded.updated_at,
 				   version = version + 1, sync_status = 'pending'
 				 RETURNING version`,
 			)
-			.bind(path, content, now)
-			.first();
+			.bind(path, content, now);
 	} else if (ifVersion === "new") {
-		row = await db
+		write = db
 			.prepare(
 				`INSERT INTO memories (path, content, created_at, updated_at) VALUES (?1, ?2, ?3, ?3)
 				 ON CONFLICT(path) DO NOTHING RETURNING version`,
 			)
-			.bind(path, content, now)
-			.first();
+			.bind(path, content, now);
 	} else {
-		row = await db
+		write = db
 			.prepare(
 				`UPDATE memories SET content = ?2, updated_at = ?3, version = version + 1, sync_status = 'pending'
 				 WHERE path = ?1 AND version = ?4 AND (?5 IS NULL OR content = ?5) RETURNING version`,
 			)
-			.bind(path, content, now, ifVersion, expectedContent ?? null)
-			.first();
+			.bind(path, content, now, ifVersion, expectedContent ?? null);
 	}
+
+	// One transaction: the write, its notes, and (for a file re-created after a
+	// delete) dropping the pending delete so the file isn't removed from the
+	// backup later. Only while the row still exists: a delete that ran after
+	// this write left a newer pending delete, which must stay.
+	const [written] = await db.batch<{ version: number }>([
+		write,
+		insertNotesIfChanged(db, path, notes, now),
+		db
+			.prepare(
+				`DELETE FROM pending_deletes
+				 WHERE path = ?1 AND EXISTS (SELECT 1 FROM memories WHERE path = ?1)`,
+			)
+			.bind(path),
+	]);
+	const row = written.results[0];
 
 	if (!row) {
 		const current = await readMemory(db, path);
 		return current ? { ok: false, kind: "conflict", current } : { ok: false, kind: "not_found" };
 	}
-
-	// A file re-created after a delete must not be removed from the backup later.
-	// Only while the row still exists: a delete that ran after this write left a
-	// newer pending delete, which must stay.
-	await db
-		.prepare(
-			`DELETE FROM pending_deletes
-			 WHERE path = ?1 AND EXISTS (SELECT 1 FROM memories WHERE path = ?1)`,
-		)
-		.bind(path)
-		.run();
 	return { ok: true, version: row.version, created: row.version === 1 };
 }
 
@@ -142,16 +160,19 @@ export async function deleteMemory(
 	db: D1Database,
 	path: string,
 	ifVersion: number,
+	notes: string[] = [],
 ): Promise<DeleteResult> {
 	const now = new Date().toISOString();
-	// A batch runs as one transaction: record the pending GitHub deletion, then delete.
-	const [, deleted] = await db.batch([
+	// A batch runs as one transaction: record the pending GitHub deletion and
+	// the change notes, then delete. A version mismatch does none of it.
+	const [, , deleted] = await db.batch([
 		db
 			.prepare(
 				`INSERT OR REPLACE INTO pending_deletes (path, sha, deleted_at)
 				 SELECT path, synced_sha, ?3 FROM memories WHERE path = ?1 AND version = ?2`,
 			)
 			.bind(path, ifVersion, now),
+		insertNotesIfChanged(db, path, notes, now),
 		db.prepare("DELETE FROM memories WHERE path = ?1 AND version = ?2").bind(path, ifVersion),
 	]);
 
@@ -172,6 +193,7 @@ async function modifyMemory(
 	db: D1Database,
 	path: string,
 	ifVersion: number,
+	notes: string[],
 	change: (content: string) => { ok: true; content: string } | { ok: false; kind: "match_count"; matches: number },
 ): Promise<EditResult> {
 	const current = await readMemory(db, path);
@@ -183,7 +205,7 @@ async function modifyMemory(
 
 	const tooLarge = validateContent(changed.content);
 	if (tooLarge) return { ok: false, kind: "too_large", message: tooLarge };
-	return writeMemory(db, path, changed.content, ifVersion, current.content);
+	return writeMemory(db, path, changed.content, ifVersion, current.content, notes);
 }
 
 export function editMemory(
@@ -192,8 +214,9 @@ export function editMemory(
 	oldStr: string,
 	newStr: string,
 	ifVersion: number,
+	notes: string[] = [],
 ): Promise<EditResult> {
-	return modifyMemory(db, path, ifVersion, (content) => {
+	return modifyMemory(db, path, ifVersion, notes, (content) => {
 		const replaced = replaceOnce(content, oldStr, newStr);
 		return replaced.ok ? replaced : { ok: false, kind: "match_count", matches: replaced.matches };
 	});
@@ -204,9 +227,10 @@ export function appendMemory(
 	path: string,
 	addition: string,
 	ifVersion: IfVersion,
+	notes: string[] = [],
 ): Promise<EditResult> {
-	if (ifVersion === "new") return writeMemory(db, path, addition, "new");
-	return modifyMemory(db, path, ifVersion, (content) => ({
+	if (ifVersion === "new") return writeMemory(db, path, addition, "new", undefined, notes);
+	return modifyMemory(db, path, ifVersion, notes, (content) => ({
 		ok: true,
 		content: appendOnNewLine(content, addition),
 	}));
