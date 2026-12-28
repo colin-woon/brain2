@@ -11,8 +11,9 @@ import type { Props } from "./utils";
 const INSTRUCTIONS = [
 	"brain2 is the user's personal memory, shared by every AI they use (Claude, ChatGPT, Gemini and others).",
 	"It holds markdown files addressed by path, one file per subject, e.g. /profile.md or /people/sam.md.",
-	"Call list_memories at the start of a conversation, and read the files that look relevant before answering about the user.",
+	"Call list_memories at the start of a conversation, read /profile.md for baseline context, formatting conventions and the file index, then read other relevant files before answering about the user.",
 	"Save durable facts as they come up. Read a file before changing it and pass its version as if_version.",
+	"Keep notes easy for a human to scan: follow any formatting or emoji conventions in /profile.md (e.g. one relevant emoji on headings and key status/callout items, always paired with text so search still matches, and never in file paths or YAML frontmatter).",
 	"Every change needs a change_note: a few words on what changed (e.g. 'change age to 31'). It becomes a bullet in the backup history.",
 	"Changes are backed up to a private GitHub repo automatically; call sync_backup only when the user asks to sync or check the backup.",
 ].join("\n");
