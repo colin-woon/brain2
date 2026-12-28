@@ -170,6 +170,27 @@ docs: update people/sam.md
 
 The subject is `docs: add`, `docs: update` or `docs: remove` plus the path. Clone the repo to browse the history; local edits there are not synced back.
 
+## How I structure my memory
+
+brain2 enforces path rules but no folder layout or schema. Leaving everything unstructured tends to produce either one bloated note or scattered files that AIs miss, so I use a few lightweight conventions (the paths below are illustrative):
+
+```
+/profile.md                        Entry point, AI rules, and an index of all files
+/people/sam.md                     One small file per subject under shallow folders
+/projects/brain2.md                Standalone project note
+/projects/trip/handoff-2026-06.md  Subfolder for an ongoing, multi-session effort
+/topics/cooking-overview.md        Short synthesis pointing to deeper notes
+/topics/cooking-recipes.md         Heavier reference note, loaded only when needed
+```
+
+- **One root entry point (`/profile.md`) with a file index.** It holds baseline context, communication preferences, and a one-line summary of every other file. After `list_memories`, reading `/profile.md` lets any AI pick the exact files it needs instead of guessing from filenames or loading everything into context.
+- **Shallow domain folders and small single-subject files.** Grouping notes one level deep (and nesting only when an ongoing project needs multiple files) keeps `read_memory` light on tokens, `edit_memory` targeted, and prefix listing or search (`list_memories`, `search_memories`) scoped.
+- **Short YAML frontmatter (`name` and `description`).** Gives FTS5 high-signal keywords to match and tells an AI what a file covers before it reads the body.
+- **Overview + detail splits for dense topics.** A compact overview file holds the takeaways and points to heavier reference files, keeping large notes out of context unless a conversation actually needs them.
+- **Dated snapshots and handoffs.** Time-sensitive notes and multi-session project handoffs carry explicit dates, paired with a rule in `/profile.md` not to treat historical snapshots as current without checking. That stops stale figures or plans from silently carrying across clients.
+- **Stable facts separated from evolving goals.** Splitting durable background from active preferences (and labeling uncommitted ideas as such) keeps edits localized and stops AIs from treating passing brainstorms as firm decisions.
+- **Visual anchor emojis for human scanning.** Placing one relevant emoji on major headings and key status/callout items (always paired with text, never in file paths or YAML frontmatter) makes notes faster to scan without hurting FTS5 search or path validation.
+
 ## Run your own
 
 You need a Cloudflare account and a GitHub account.
