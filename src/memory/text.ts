@@ -1,13 +1,21 @@
 /** Pure text helpers for editing and searching memory files. */
 
-export type ReplaceResult = { ok: true; content: string } | { ok: false; matches: number };
+export type ReplaceResult =
+	{ ok: true; content: string } | { ok: false; matches: number };
 
 /** Replaces `oldStr` with `newStr` only if it occurs exactly once in `content`. */
-export function replaceOnce(content: string, oldStr: string, newStr: string): ReplaceResult {
+export function replaceOnce(
+	content: string,
+	oldStr: string,
+	newStr: string,
+): ReplaceResult {
 	const matches = content.split(oldStr).length - 1;
 	if (matches !== 1) return { ok: false, matches };
 	const at = content.indexOf(oldStr);
-	return { ok: true, content: content.slice(0, at) + newStr + content.slice(at + oldStr.length) };
+	return {
+		ok: true,
+		content: content.slice(0, at) + newStr + content.slice(at + oldStr.length),
+	};
 }
 
 /** Appends `addition` on a new line, without adding a blank line if `existing` already ends with one. */
@@ -27,7 +35,9 @@ const MAX_SEARCH_TERMS = 20;
 export function toFtsQuery(text: string, mode: "all" | "any"): string | null {
 	const words = text.toLowerCase().match(/[\p{L}\p{N}]+/gu);
 	if (!words) return null;
-	const terms = [...new Set(words)].slice(0, MAX_SEARCH_TERMS).map((w) => `"${w}"*`);
+	const terms = [...new Set(words)]
+		.slice(0, MAX_SEARCH_TERMS)
+		.map((w) => `"${w}"*`);
 	return terms.join(mode === "all" ? " AND " : " OR ");
 }
 

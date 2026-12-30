@@ -1,11 +1,18 @@
 import { describe, expect, it } from "vitest";
-import { MAX_CONTENT_BYTES, validateContent, validatePath, validatePrefix } from "./paths";
+import {
+	MAX_CONTENT_BYTES,
+	validateContent,
+	validatePath,
+	validatePrefix,
+} from "./paths";
 
 describe("validatePath", () => {
-	it.each(["/profile.md", "/people/sam.md", "/projects/brain2.md", "/a/b_c/d-e.md"])(
-		"accepts %s",
-		(p) => expect(validatePath(p)).toBeNull(),
-	);
+	it.each([
+		"/profile.md",
+		"/people/sam.md",
+		"/projects/brain2.md",
+		"/a/b_c/d-e.md",
+	])("accepts %s", (p) => expect(validatePath(p)).toBeNull());
 
 	it.each([
 		"profile.md", // no leading slash
@@ -25,12 +32,14 @@ describe("validatePath", () => {
 });
 
 describe("validatePrefix", () => {
-	it.each(["/", "/people/", "/people", "/people/sa", "/people/sam.md"])("accepts %s", (p) =>
-		expect(validatePrefix(p)).toBeNull(),
+	it.each(["/", "/people/", "/people", "/people/sa", "/people/sam.md"])(
+		"accepts %s",
+		(p) => expect(validatePrefix(p)).toBeNull(),
 	);
 
-	it.each(["", "people/", "/People/", "/people//", "/../", "/a b/"])("rejects %j", (p) =>
-		expect(validatePrefix(p)).not.toBeNull(),
+	it.each(["", "people/", "/People/", "/people//", "/../", "/a b/"])(
+		"rejects %j",
+		(p) => expect(validatePrefix(p)).not.toBeNull(),
 	);
 });
 
@@ -41,6 +50,8 @@ describe("validateContent", () => {
 
 	it("rejects content over the limit, counting bytes not characters", () => {
 		expect(validateContent("a".repeat(MAX_CONTENT_BYTES + 1))).not.toBeNull();
-		expect(validateContent("é".repeat(MAX_CONTENT_BYTES / 2 + 1))).not.toBeNull();
+		expect(
+			validateContent("é".repeat(MAX_CONTENT_BYTES / 2 + 1)),
+		).not.toBeNull();
 	});
 });

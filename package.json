@@ -8,7 +8,11 @@
 		"start": "wrangler dev",
 		"cf-typegen": "wrangler types",
 		"type-check": "tsc --noEmit",
-		"test": "vitest run"
+		"lint": "biome check .",
+		"lint:fix": "biome check --write .",
+		"commitlint": "node scripts/check-commit-msg.mjs",
+		"test": "vitest run",
+		"verify": "npm run type-check && npm run lint && npm test"
 	},
 	"dependencies": {
 		"@cloudflare/workers-oauth-provider": "^1.2.4",
@@ -20,6 +24,7 @@
 		"zod": "^4.4.3"
 	},
 	"devDependencies": {
+		"@biomejs/biome": "2.6.12",
 		"@cloudflare/workers-types": "^4.20260628.1",
 		"typescript": "6.0.3",
 		"vitest": "^5.1.2",

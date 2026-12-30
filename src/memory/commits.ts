@@ -15,16 +15,29 @@ const WRAP_AT = 72;
 export function cleanNotes(note: string): string[] {
 	return note
 		.split(/\r?\n/)
-		.map((line) => line.trim().replace(/^[-*]\s*/, "").trim())
+		.map((line) =>
+			line
+				.trim()
+				.replace(/^[-*]\s*/, "")
+				.trim(),
+		)
 		.filter((line) => line !== "")
 		.slice(0, MAX_NOTES_PER_CHANGE)
-		.map((line) => (line.length > MAX_NOTE_LENGTH ? `${line.slice(0, MAX_NOTE_LENGTH - 1)}…` : line));
+		.map((line) =>
+			line.length > MAX_NOTE_LENGTH
+				? `${line.slice(0, MAX_NOTE_LENGTH - 1)}…`
+				: line,
+		);
 }
 
 export type CommitKind = "add" | "update" | "remove";
 
 /** Builds e.g. "docs: update people/sam.md", a blank line, then the notes as wrapped bullets. */
-export function commitMessage(kind: CommitKind, path: string, notes: string[]): string {
+export function commitMessage(
+	kind: CommitKind,
+	path: string,
+	notes: string[],
+): string {
 	const subject = `docs: ${kind} ${path.replace(/^\//, "")}`;
 	if (notes.length === 0) return subject;
 	return `${subject}\n\n${notes.map(bullet).join("\n")}`;
