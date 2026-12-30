@@ -8,10 +8,10 @@ This document is the brief for building it. Read the whole thing before writing 
 
 ## 1. Current state
 
-Phases 1–3 are live at `https://brain2.colin-wyj.workers.dev/mcp`; phase 4 is in progress (section 7).
+Phases 1–4 are live at `https://brain2.colin-wyj.workers.dev/mcp` (section 7).
 
 - Built on Cloudflare's remote MCP server template with GitHub OAuth (`workers-oauth-provider`, stateless `McpServer`). The template's demo tools are gone.
-- Seven memory tools (section 4) over D1, with `if_version` optimistic concurrency and FTS5 search.
+- Eight memory tools (section 4) over D1, with `if_version` optimistic concurrency, FTS5 search, required `change_note` bullets, and on-demand `sync_backup`.
 - Only the GitHub login `colin-woon` may use them.
 - Every change is mirrored to the private repo `colin-woon/brain2-memory`: an immediate sync per change, plus a cron retry pass every 15 minutes. Per-path locks in D1 keep syncs of one file from overlapping.
 - Workers Builds runs the tests, applies D1 migrations and deploys on every merge to `main`.
@@ -36,6 +36,7 @@ Memory is a set of **markdown files addressed by path**, for example:
 - The mirror is **one-way** (D1 → GitHub). Edits made directly in the backup repo are not synced back and will be overwritten by D1. See section 6 for the design and section 10 for the repo split.
 
 ### Why D1 (not KV or R2)
+
 - KV is eventually consistent (about 60s propagation). A note saved from Claude could be stale when ChatGPT reads it seconds later. KV is also limited to 1 write per second per key.
 - R2 has no querying or search, so it's a poor fit for small notes.
 - D1 gives strong consistency, prefix listing, and full-text search (SQLite FTS5).
@@ -67,6 +68,7 @@ CREATE VIRTUAL TABLE memories_fts USING fts5(path, content, content='memories', 
 - Deletes: hard-delete the row, and record a pending deletion so the GitHub sync removes the file. A small `pending_deletes(path, sha)` table is fine.
 
 ### Path rules (validate on every call)
+
 - Must start with `/` and end with `.md`.
 - Lowercase letters, digits, `-`, `_` and `/` only. No `..`, no empty segments, no leading or trailing whitespace.
 - Max length is about 200 chars. Content max is about 100 KB (reject larger).
@@ -77,24 +79,26 @@ CREATE VIRTUAL TABLE memories_fts USING fts5(path, content, content='memories', 
 
 Tool descriptions matter a lot, because they are how each AI decides when to call a tool. Write them clearly, as instructions to the AI.
 
-| Tool | Input | Behavior |
-|---|---|---|
-| `list_memories` | `prefix?` (default `/`) | Returns paths, sizes and `updated_at` under the prefix. The AI should call this first to see what exists. |
-| `read_memory` | `path` or `paths[]` (max ~20) | Returns content and `version` for each. Missing path → clear "not found" message, not a thrown error. |
-| `write_memory` | `path`, `content`, `if_version?` | Creates or fully replaces a file. If `if_version` is given and doesn't match the current version, reject and return the current content plus version so the AI can merge and retry. Bumps `version` and triggers the GitHub sync. |
-| `edit_memory` | `path`, `old_str`, `new_str`, `if_version` | Replaces exactly one occurrence. Reject on zero or multiple matches. This is cheaper than rewriting whole files. |
-| `append_memory` | `path`, `content`, `if_version` | Appends on a new line. Creates the file if `if_version` is `"new"`. |
-| `delete_memory` | `path`, `if_version` | Deletes the file and syncs the deletion to GitHub. |
-| `search_memories` | `query`, `prefix?`, `limit?` (default 10) | FTS5 search. Returns path, a short snippet and `updated_at`. |
-| `sync_backup` | `status_only?` | Runs one backup pass now (up to 15 files) and reports what is pending, failed or waiting to be deleted. Only for when the user asks. (Phase 4) |
+| Tool              | Input                                      | Behavior                                                                                                                                                                                                                          |
+| ----------------- | ------------------------------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `list_memories`   | `prefix?` (default `/`)                    | Returns paths, sizes and `updated_at` under the prefix. The AI should call this first to see what exists.                                                                                                                         |
+| `read_memory`     | `path` or `paths[]` (max ~20)              | Returns content and `version` for each. Missing path → clear "not found" message, not a thrown error.                                                                                                                             |
+| `write_memory`    | `path`, `content`, `if_version?`           | Creates or fully replaces a file. If `if_version` is given and doesn't match the current version, reject and return the current content plus version so the AI can merge and retry. Bumps `version` and triggers the GitHub sync. |
+| `edit_memory`     | `path`, `old_str`, `new_str`, `if_version` | Replaces exactly one occurrence. Reject on zero or multiple matches. This is cheaper than rewriting whole files.                                                                                                                  |
+| `append_memory`   | `path`, `content`, `if_version`            | Appends on a new line. Creates the file if `if_version` is `"new"`.                                                                                                                                                               |
+| `delete_memory`   | `path`, `if_version`                       | Deletes the file and syncs the deletion to GitHub.                                                                                                                                                                                |
+| `search_memories` | `query`, `prefix?`, `limit?` (default 10)  | FTS5 search. Returns path, a short snippet and `updated_at`.                                                                                                                                                                      |
+| `sync_backup`     | `status_only?`                             | Runs one backup pass now (up to 15 files) and reports what is pending, failed or waiting to be deleted. Only for when the user asks. (Phase 4)                                                                                    |
 
 The four tools that change a file (`write_memory`, `edit_memory`, `append_memory`, `delete_memory`) also take a required `change_note`: a few words on what changed, one line per change. It becomes the bullets of the backup commit (section 6).
 
 Suggested descriptions, to refine:
+
 - `list_memories`: "List the user's saved memory files. Call this at the start of a conversation, or before saying you don't know something about the user."
 - `write_memory`: "Save durable facts about the user (who they are, people in their life, ongoing projects, preferences) as markdown. One file per subject. Read the file first and update it rather than overwriting it blindly."
 
 Also:
+
 - Remove the `add` tool. Keep `userInfoOctokit` only if useful for debugging, or remove it too.
 - Consider an MCP **resource** or prompt that returns `/profile.md`, so clients can auto-load it. This is optional and not part of v1.
 
@@ -120,6 +124,7 @@ Also:
 - If the server sees a sha conflict, D1 wins. Re-fetch the sha and overwrite.
 
 ### Sync design (one-way mirror)
+
 - The sync step lives in `src/memory/sync.ts`. It selects rows where `sync_status != 'synced'`, plus everything in `pending_deletes`, and pushes them to GitHub one file per commit.
 - It always reads the **current** D1 content when it runs, so rapid edits to one file collapse into a single commit.
 - After a successful commit, store the new blob sha and set `synced` only `WHERE version = <the version that was pushed>`. If the file changed during the push, the row stays pending and the next pass picks it up.
@@ -131,6 +136,7 @@ Also:
 - One commit per file is fine at personal scale. The git data API could make atomic multi-file commits, but it isn't needed.
 
 ### Commit messages (Phase 4)
+
 The backup history should read like this repo's: any AI that shares the memory can scan it.
 
 ```
@@ -147,6 +153,7 @@ docs: update profile.md
 - The MCP server sends `instructions` on connect telling every client to give a `change_note` with each change.
 
 ### Manual sync (Phase 4)
+
 - `sync_backup` runs the same pass as the cron (`syncAll`, at most 15 files, so it stays inside the Worker subrequest limit) inside the tool call and reports the result. If more remain, it says to call it again.
 - `status_only: true` only reads D1 and reports counts of pending and failed files, deletions waiting, the oldest unsynced change and up to 10 failed paths.
 - Backup status appears only in this tool's reply, never in the other tools' replies.
@@ -157,6 +164,7 @@ docs: update profile.md
 ## 7. Build phases
 
 **Phase 1 (core): done.**
+
 1. D1 database, binding and migration.
 2. Path validation helper.
 3. `list_memories`, `read_memory`, `write_memory`, `delete_memory`.
@@ -165,22 +173,26 @@ docs: update profile.md
 6. Deploy and test from Claude (connect the remote MCP URL as a connector).
 
 **Phase 2 (editing and search): done.**
+
 1. `edit_memory`, `append_memory`.
 2. `if_version` optimistic concurrency on all writes.
 3. FTS5 table, triggers and `search_memories`.
 
 **Phase 3 (backup): done.**
+
 1. Backup repo, fine-grained token and secrets.
 2. Commit-on-write via `waitUntil`.
 3. Cron retry for failed and pending syncs.
 
-**Phase 4 (readable backup and manual sync):**
+**Phase 4 (readable backup and manual sync): done.**
+
 1. `change_notes` table and a required `change_note` on every write and delete tool.
 2. Conventional Commit subjects and bullet bodies in the backup repo (section 6).
 3. `sync_backup` tool for on-demand sync and status.
 4. MCP server `instructions`.
 
 **Later / only if needed (don't build now):**
+
 - Semantic search with Cloudflare Vectorize.
 - R2 for attachments.
 - Restore-from-GitHub script.
@@ -210,9 +222,9 @@ docs: update profile.md
 
 There are two repos, and they don't reference each other. The Worker is the only link between them.
 
-| Repo | Visibility | Contents |
-|---|---|---|
-| `brain2` (this repo) | Public | Server code, migrations (schema only), docs. No memory content. |
+| Repo                       | Visibility  | Contents                                                                                   |
+| -------------------------- | ----------- | ------------------------------------------------------------------------------------------ |
+| `brain2` (this repo)       | Public      | Server code, migrations (schema only), docs. No memory content.                            |
 | `colin-woon/brain2-memory` | **Private** | Memories as markdown files, one commit per change. Written only by the Worker's sync step. |
 
 ```
@@ -226,6 +238,7 @@ AI client ──> Worker (public code repo) ──> D1 (Cloudflare, live data)
 - **Why public:** CodeRabbit's free plan gives full reviews on public repos only.
 
 ### Checklist before making the code repo public (done)
+
 1. Scan the **full git history** (not just the current tree) for secrets, `.dev.vars` or `.env` files, and any seed or test data containing real memories. Rotate anything found or rewrite history.
 2. Review `wrangler.jsonc`: the D1 `database_id`, KV `id`, worker URL (`MCP_RESOURCE`) and the hardcoded `ALLOWED_LOGIN`. They aren't credentials, but consider moving them to a gitignored file with a committed `wrangler.example.jsonc`.
 3. Confirm the endpoint's auth relies on secrets (OAuth, `wrangler secret`), not on the code being private. Public code means anyone can read how auth works.
