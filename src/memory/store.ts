@@ -44,7 +44,10 @@ export type DeleteResult =
 	| { ok: false; kind: "conflict"; current: MemoryFile }
 	| { ok: false; kind: "not_found" };
 
-export async function listMemories(db: D1Database, prefix: string): Promise<MemoryListing[]> {
+export async function listMemories(
+	db: D1Database,
+	prefix: string,
+): Promise<MemoryListing[]> {
 	const { results } = await db
 		.prepare(
 			`SELECT path, length(CAST(content AS BLOB)) AS size, updated_at
@@ -55,9 +58,14 @@ export async function listMemories(db: D1Database, prefix: string): Promise<Memo
 	return results;
 }
 
-export async function readMemory(db: D1Database, path: string): Promise<MemoryFile | null> {
+export async function readMemory(
+	db: D1Database,
+	path: string,
+): Promise<MemoryFile | null> {
 	return db
-		.prepare("SELECT path, content, version, updated_at FROM memories WHERE path = ?")
+		.prepare(
+			"SELECT path, content, version, updated_at FROM memories WHERE path = ?",
+		)
 		.bind(path)
 		.first<MemoryFile>();
 }
@@ -81,7 +89,12 @@ export async function readMemories(
  * as the change, only if the statement just before it changed a row: a
  * rejected write leaves no notes behind.
  */
-function insertNotesIfChanged(db: D1Database, path: string, notes: string[], now: string) {
+function insertNotesIfChanged(
+	db: D1Database,
+	path: string,
+	notes: string[],
+	now: string,
+) {
 	return db
 		.prepare(
 			`INSERT INTO change_notes (path, note, created_at)
@@ -151,7 +164,9 @@ export async function writeMemory(
 
 	if (!row) {
 		const current = await readMemory(db, path);
-		return current ? { ok: false, kind: "conflict", current } : { ok: false, kind: "not_found" };
+		return current
+			? { ok: false, kind: "conflict", current }
+			: { ok: false, kind: "not_found" };
 	}
 	return { ok: true, version: row.version, created: row.version === 1 };
 }
@@ -173,12 +188,16 @@ export async function deleteMemory(
 			)
 			.bind(path, ifVersion, now),
 		insertNotesIfChanged(db, path, notes, now),
-		db.prepare("DELETE FROM memories WHERE path = ?1 AND version = ?2").bind(path, ifVersion),
+		db
+			.prepare("DELETE FROM memories WHERE path = ?1 AND version = ?2")
+			.bind(path, ifVersion),
 	]);
 
 	if (deleted.meta.changes === 0) {
 		const current = await readMemory(db, path);
-		return current ? { ok: false, kind: "conflict", current } : { ok: false, kind: "not_found" };
+		return current
+			? { ok: false, kind: "conflict", current }
+			: { ok: false, kind: "not_found" };
 	}
 	return { ok: true };
 }
@@ -194,18 +213,30 @@ async function modifyMemory(
 	path: string,
 	ifVersion: number,
 	notes: string[],
-	change: (content: string) => { ok: true; content: string } | { ok: false; kind: "match_count"; matches: number },
+	change: (
+		content: string,
+	) =>
+		| { ok: true; content: string }
+		| { ok: false; kind: "match_count"; matches: number },
 ): Promise<EditResult> {
 	const current = await readMemory(db, path);
 	if (!current) return { ok: false, kind: "not_found" };
-	if (current.version !== ifVersion) return { ok: false, kind: "conflict", current };
+	if (current.version !== ifVersion)
+		return { ok: false, kind: "conflict", current };
 
 	const changed = change(current.content);
 	if (!changed.ok) return changed;
 
 	const tooLarge = validateContent(changed.content);
 	if (tooLarge) return { ok: false, kind: "too_large", message: tooLarge };
-	return writeMemory(db, path, changed.content, ifVersion, current.content, notes);
+	return writeMemory(
+		db,
+		path,
+		changed.content,
+		ifVersion,
+		current.content,
+		notes,
+	);
 }
 
 export function editMemory(
@@ -218,7 +249,9 @@ export function editMemory(
 ): Promise<EditResult> {
 	return modifyMemory(db, path, ifVersion, notes, (content) => {
 		const replaced = replaceOnce(content, oldStr, newStr);
-		return replaced.ok ? replaced : { ok: false, kind: "match_count", matches: replaced.matches };
+		return replaced.ok
+			? replaced
+			: { ok: false, kind: "match_count", matches: replaced.matches };
 	});
 }
 
@@ -229,7 +262,8 @@ export function appendMemory(
 	ifVersion: IfVersion,
 	notes: string[] = [],
 ): Promise<EditResult> {
-	if (ifVersion === "new") return writeMemory(db, path, addition, "new", undefined, notes);
+	if (ifVersion === "new")
+		return writeMemory(db, path, addition, "new", undefined, notes);
 	return modifyMemory(db, path, ifVersion, notes, (content) => ({
 		ok: true,
 		content: appendOnNewLine(content, addition),

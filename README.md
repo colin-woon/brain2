@@ -99,16 +99,16 @@ Any GitHub user can finish sign-in, but every memory tool checks the login again
 
 ## Tools
 
-| Tool | What it does |
-|---|---|
-| `list_memories` | Lists saved files (path, size, last update) under a prefix. AIs call it first. |
-| `read_memory` | Reads one file or up to 20, with each file's `version`. |
-| `write_memory` | Creates or replaces a whole file. |
-| `edit_memory` | Replaces one exact passage in a file. |
-| `append_memory` | Adds text to the end of a file. |
-| `delete_memory` | Deletes a file. |
-| `search_memories` | Full-text search over paths and content, with snippets. |
-| `sync_backup` | Backs up pending changes now and reports the backup status. |
+| Tool              | What it does                                                                   |
+| ----------------- | ------------------------------------------------------------------------------ |
+| `list_memories`   | Lists saved files (path, size, last update) under a prefix. AIs call it first. |
+| `read_memory`     | Reads one file or up to 20, with each file's `version`.                        |
+| `write_memory`    | Creates or replaces a whole file.                                              |
+| `edit_memory`     | Replaces one exact passage in a file.                                          |
+| `append_memory`   | Adds text to the end of a file.                                                |
+| `delete_memory`   | Deletes a file.                                                                |
+| `search_memories` | Full-text search over paths and content, with snippets.                        |
+| `sync_backup`     | Backs up pending changes now and reports the backup status.                    |
 
 - Changes take `if_version` (the version the AI last read). If another AI changed the file since, the change is rejected and the current content comes back so the AI can merge and retry.
 - Changes take a required `change_note`, such as `change age to 31`. It becomes a bullet in the backup commit.
@@ -199,9 +199,11 @@ You need a Cloudflare account and a GitHub account.
    - Homepage URL: `https://<worker-name>.<your-subdomain>.workers.dev`
    - Callback URL: `https://<worker-name>.<your-subdomain>.workers.dev/callback`
 2. **Cloudflare resources**, then put their ids in [wrangler.jsonc](wrangler.jsonc):
+
    ```bash
    npx wrangler kv namespace create OAUTH_KV
    ```
+
    ```bash
    npx wrangler d1 create brain2
    ```
@@ -210,18 +212,23 @@ You need a Cloudflare account and a GitHub account.
    - `GITHUB_BACKUP_REPO`: `owner/name` of an empty private repo for the backup.
 4. **Allowlist**: set `ALLOWED_LOGIN` in [src/memory/tools.ts](src/memory/tools.ts) to your GitHub login.
 5. **Secrets**:
+
    ```bash
    npx wrangler secret put GITHUB_CLIENT_ID
    ```
+
    ```bash
    npx wrangler secret put GITHUB_CLIENT_SECRET
    ```
+
    ```bash
    npx wrangler secret put COOKIE_ENCRYPTION_KEY
    ```
+
    ```bash
    npx wrangler secret put GITHUB_BACKUP_TOKEN
    ```
+
    `COOKIE_ENCRYPTION_KEY` is any random string (`openssl rand -hex 32`). `GITHUB_BACKUP_TOKEN` is a [fine-grained token](https://github.com/settings/personal-access-tokens) for the backup repo only, with **Contents: read and write**. Without it, the backup is skipped.
 6. **Deploy**: connect the repo to [Workers Builds](https://developers.cloudflare.com/workers/ci-cd/builds/) and have its build run the tests, apply the remote D1 migrations (`npx wrangler d1 migrations apply brain2 --remote`), then `npx wrangler deploy`. Every merge to `main` then deploys.
 
@@ -232,6 +239,7 @@ The server URL is your `MCP_RESOURCE`, e.g. `https://brain2.<subdomain>.workers.
 - **Claude** (web, desktop, mobile): Settings → Connectors → Add custom connector, paste the URL, then sign in with GitHub.
 - **ChatGPT, Gemini and others**: add it as a remote MCP server or connector the same way, wherever the client supports one.
 - **Clients without remote MCP or OAuth**: use [`mcp-remote`](https://www.npmjs.com/package/mcp-remote) as a local adapter:
+
   ```json
   {
     "mcpServers": {
@@ -247,13 +255,16 @@ Then ask the AI something like "what do you know about me?" and it should call `
 1. Create a second GitHub OAuth app with Homepage `http://localhost:8788` and callback `http://localhost:8788/callback`.
 2. Copy [.dev.vars.example](.dev.vars.example) to `.dev.vars` and fill it in (it is gitignored).
 3. Set up the local database and start the server on port 8788:
+
    ```bash
    npx wrangler d1 migrations apply brain2 --local
    ```
+
    ```bash
    npm run dev
    ```
 4. Connect the [MCP Inspector](https://modelcontextprotocol.io/docs/tools/inspector) to `http://localhost:8788/mcp`:
+
    ```bash
    npx @modelcontextprotocol/inspector@latest
    ```

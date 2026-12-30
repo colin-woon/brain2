@@ -3,57 +3,57 @@
  * https://developers.cloudflare.com/workers/wrangler/configuration/
  */
 {
-  "$schema": "node_modules/wrangler/config-schema.json",
-  "name": "brain2",
-  "main": "src/index.ts",
-  "compatibility_date": "2025-03-10",
-  "compatibility_flags": ["nodejs_compat"],
-  // The URL MCP clients connect to. Set it to your deployed URL, for example
-  // https://<worker-name>.<your-subdomain>.workers.dev/mcp
-  "vars": {
-    "MCP_RESOURCE": "https://brain2.colin-wyj.workers.dev/mcp",
-    // Private repo that receives a commit for every memory change (Phase 3).
-    // The token is the GITHUB_BACKUP_TOKEN secret; without it, sync is skipped.
-    "GITHUB_BACKUP_REPO": "colin-woon/brain2-memory",
-  },
-  // Retry pass for failed or pending GitHub backup syncs.
-  "triggers": {
-    "crons": ["*/15 * * * *"],
-  },
-  /**
+	"$schema": "node_modules/wrangler/config-schema.json",
+	"name": "brain2",
+	"main": "src/index.ts",
+	"compatibility_date": "2025-03-10",
+	"compatibility_flags": ["nodejs_compat"],
+	// The URL MCP clients connect to. Set it to your deployed URL, for example
+	// https://<worker-name>.<your-subdomain>.workers.dev/mcp
+	"vars": {
+		"MCP_RESOURCE": "https://brain2.colin-wyj.workers.dev/mcp",
+		// Private repo that receives a commit for every memory change (Phase 3).
+		// The token is the GITHUB_BACKUP_TOKEN secret; without it, sync is skipped.
+		"GITHUB_BACKUP_REPO": "colin-woon/brain2-memory"
+	},
+	// Retry pass for failed or pending GitHub backup syncs.
+	"triggers": {
+		"crons": ["*/15 * * * *"]
+	},
+	/**
 	 * Note: Use secrets to store sensitive data.
 	 * https://developers.cloudflare.com/workers/configuration/secrets/
-	 * 
+	 *
 	 * Commands to set secrets:
 	 * npx wrangler secret put GITHUB_CLIENT_ID
 	 * npx wrangler secret put GITHUB_CLIENT_SECRET
 	 * npx wrangler secret put COOKIE_ENCRYPTION_KEY
 	 */
-  "kv_namespaces": [
-    {
-      "binding": "OAUTH_KV",
-      "id": "607e2c4cf403469184ba7a058ce82c0d"
-    }
-  ],
-  "d1_databases": [
-    {
-      "binding": "DB",
-      "database_name": "brain2",
-      "database_id": "d08e5dd6-1015-480a-becc-82aa42857970",
-      "migrations_dir": "migrations"
-    }
-  ],
-  "observability": {
-    "enabled": true
-  },
-  "dev": {
-    "port": 8788
-  },
-  "secrets": {
-    "required": [
-      "GITHUB_CLIENT_ID",
-      "GITHUB_CLIENT_SECRET",
-      "COOKIE_ENCRYPTION_KEY"
-    ]
-  }
+	"kv_namespaces": [
+		{
+			"binding": "OAUTH_KV",
+			"id": "607e2c4cf403469184ba7a058ce82c0d"
+		}
+	],
+	"d1_databases": [
+		{
+			"binding": "DB",
+			"database_name": "brain2",
+			"database_id": "d08e5dd6-1015-480a-becc-82aa42857970",
+			"migrations_dir": "migrations"
+		}
+	],
+	"observability": {
+		"enabled": true
+	},
+	"dev": {
+		"port": 8788
+	},
+	"secrets": {
+		"required": [
+			"GITHUB_CLIENT_ID",
+			"GITHUB_CLIENT_SECRET",
+			"COOKIE_ENCRYPTION_KEY"
+		]
+	}
 }

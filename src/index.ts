@@ -19,7 +19,10 @@ const INSTRUCTIONS = [
 ].join("\n");
 
 function createServer() {
-	const server = new McpServer({ name: "brain2", version: "1.0.0" }, { instructions: INSTRUCTIONS });
+	const server = new McpServer(
+		{ name: "brain2", version: "1.0.0" },
+		{ instructions: INSTRUCTIONS },
+	);
 	// Context from the auth process, encrypted and stored in the auth token.
 	const props = getMcpAuthContext()?.props as Props | undefined;
 	const backup = backupFromEnv(env);
@@ -42,14 +45,18 @@ const oauthProvider = new OAuthProvider<Env>({
 	apiRoute: "/mcp",
 	authorizeEndpoint: "/authorize",
 	clientRegistrationEndpoint: "/register",
-	defaultHandler: GitHubHandler as any,
+	defaultHandler: {
+		fetch: (request, bindings, ctx) =>
+			GitHubHandler.fetch(request, bindings, ctx),
+	},
 	tokenEndpoint: "/token",
 	// The URL MCP clients connect to. Every token is bound to it.
 	resourceMetadata: { resource: env.MCP_RESOURCE },
 });
 
 export default {
-	fetch: (request, bindings, ctx) => oauthProvider.fetch(request, bindings, ctx),
+	fetch: (request, bindings, ctx) =>
+		oauthProvider.fetch(request, bindings, ctx),
 	// Cron Trigger: retry failed or pending GitHub backup syncs.
 	scheduled(_controller, bindings, ctx) {
 		const backup = backupFromEnv(bindings);
